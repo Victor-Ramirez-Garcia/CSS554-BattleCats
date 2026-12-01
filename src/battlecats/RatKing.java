@@ -24,6 +24,8 @@ public class RatKing {
   private static final int EARLY_RALLY_MIN_RAT_COST =
       GameConstants.BUILD_ROBOT_BASE_COST + 3 * GameConstants.BUILD_ROBOT_COST_INCREASE;
   private int kingSlot = -1;
+  private int lastSignalStamp;
+  private MapLocation lastSignalLocation;
   // Rally centre chosen by this king, reused while it stays passable.
   private MapLocation rally;
 
@@ -31,9 +33,6 @@ public class RatKing {
   /** Runs the king's food accounting, combat, evasion, spawning, and signaling for one turn. */
   public void takeTurn(RobotController rc) throws GameActionException {
     foodBudget.observeStart(rc.getGlobalCheese());
-    if (kingSlot < 0) {
-      kingSlot = !KingSignal.homeIsFresh(rc) ? 0 : KingSignal.claimSecondarySlot(rc);
-    }
     rc.setIndicatorString("KING spawned=" + spawned);
     if (!biteEnemyRat(rc)) {
       CatTactics.tryBite(rc, rc.senseNearbyRobots(-1, Team.NEUTRAL));
@@ -41,9 +40,16 @@ public class RatKing {
     List<RobotInfo> threats = senseThreats(rc);
     avoidEnemyThreats(rc, threats);
     spawnRat(rc);
+    // Select or reclaim the slot only when ready to publish. A king that missed turns
+    // may find that another king already took its previous slot.
+    boolean ownsSlot = kingSlot >= 0 && lastSignalLocation != null
+        && KingSignal.ownsSlot(rc, kingSlot, lastSignalStamp, lastSignalLocation);
+    if (!ownsSlot) {
+      kingSlot = -1;
+    }
     if (kingSlot == 0 || !KingSignal.homeIsFresh(rc)) {
       takeOverSlotZero(rc);
-      KingSignal.publish(rc);
+      publishOwnLocation(rc);
       KingSignal.publishPromotionFunding(rc, foodBudget.canFeedAnotherKing());
       if (shouldPublishRally(rc, threats)) {
         KingSignal.publishRally(rc, chooseRally(rc));
@@ -55,7 +61,7 @@ public class RatKing {
         kingSlot = KingSignal.claimSecondarySlot(rc);
       }
       if (kingSlot >= 1) {
-        KingSignal.publishAtSlot(rc, kingSlot);
+        publishOwnLocation(rc);
       }
       KingSignal.publishSecondKing(rc);
     }
@@ -63,12 +69,22 @@ public class RatKing {
   }
 
   //PRIVATE METHODS
+  private void publishOwnLocation(RobotController rc) throws GameActionException {
+    int round = rc.getRoundNum();
+    MapLocation location = rc.getLocation();
+    KingSignal.publishAtSlot(rc, kingSlot);
+    if (rc.getRoundNum() == round) {
+      lastSignalStamp = round / 2 + 1;
+      lastSignalLocation = location;
+    }
+  }
+
   private void takeOverSlotZero(RobotController rc) throws GameActionException {
     if (kingSlot > 0) {
       KingSignal.clearSlot(rc, kingSlot);
-      if (KingSignal.nearestOtherKing(rc, 0) == null) {
-        KingSignal.clearSecondKing(rc);
-      }
+    }
+    if (kingSlot != 0 && KingSignal.nearestOtherKing(rc, 0) == null) {
+      KingSignal.clearSecondKing(rc);
     }
     kingSlot = 0;
   }

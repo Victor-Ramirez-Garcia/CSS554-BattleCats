@@ -90,6 +90,16 @@ public final class KingSignal {
     rc.writeSharedArray(slotStamp(slot), 0);
   }
 
+  /** Checks that a king's last publication still owns its slot after a missed turn. */
+  static boolean ownsSlot(RobotController rc, int slot, int stamp, MapLocation location)
+      throws GameActionException {
+    int round = rc.getRoundNum();
+    return rc.readSharedArray(slotStamp(slot)) == stamp
+        && rc.readSharedArray(slotX(slot)) == location.x
+        && rc.readSharedArray(slotY(slot)) == location.y
+        && rc.getRoundNum() == round;
+  }
+
   /**
    * Finds the first secondary slot (1..MAX_KING_SLOTS-1) whose stamp is not fresh, or -1 if all
    * secondary slots are currently claimed by live kings.

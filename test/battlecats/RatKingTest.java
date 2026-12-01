@@ -122,11 +122,10 @@ public class RatKingTest {
     assertEquals(world.location.x, world.shared[0]);
     assertEquals(53, world.shared[2]);
 
-    world.shared[0] = 3;
     world.round = 106;
-    world.shared[2] = 54;
     king.takeTurn(world.rc);
     assertEquals("The new owner keeps publishing", world.location.x, world.shared[0]);
+    assertEquals(54, world.shared[2]);
   }
 
     @Test
@@ -432,6 +431,30 @@ public class RatKingTest {
     assertEquals(204 / 2 + 1, world.shared[2]);
     assertEquals("Old secondary slot stamp must be cleared on takeover", 0, world.shared[10]);
     assertEquals("SECOND_KING_SLOT must be cleared when no other king exists", 0, world.shared[7]);
+  }
+
+  @Test
+  public void returningSecondaryDoesNotOverwriteAnotherKingsFreshSlot() throws Exception {
+    World original = world();
+    original.round = 200;
+    original.shared[2] = 101;
+    RatKing king = new RatKing();
+    king.takeTurn(original.rc);
+    assertEquals(101, original.shared[10]);
+
+    original.round = 204;
+    original.shared[2] = 103; // The primary still publishes separately.
+    original.shared[8] = 18;
+    original.shared[9] = 18;
+    original.shared[10] = 103; // Another king reclaimed the stale secondary slot.
+    king.takeTurn(original.rc);
+
+    assertEquals(18, original.shared[8]);
+    assertEquals(18, original.shared[9]);
+    assertEquals(103, original.shared[10]);
+    assertEquals(original.location.x, original.shared[11]);
+    assertEquals(original.location.y, original.shared[12]);
+    assertEquals(103, original.shared[13]);
   }
 
     private static World world(RobotInfo... robots) {
