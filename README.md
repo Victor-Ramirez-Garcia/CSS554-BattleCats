@@ -22,6 +22,13 @@ inspect the code and results before proposing a PR; human contributors can use
 the PR for teammate review. Choose checks appropriate to other changes;
 documentation-only PRs need link and diff checks rather than game simulations.
 
+## Sprint 4 reports
+
+Run `./gradlew check` to generate JaCoCo coverage and enforce the 71% line
+coverage gate. The course requires more than 70%. With Python 3.10 or later,
+run `python tools/sprint4_report.py` after `check` to export per-method cyclomatic
+complexity to `build/reports/sprint4/complexity.csv`.
+
 ## Run and check
 
 Install a 64-bit JDK 21 and set `JAVA_HOME` to its installation directory.
