@@ -210,6 +210,133 @@ public class KingSignalTest {
     }
   }
 
+  @Test
+  public void readReturnsNearestFreshKingAcrossMultiplePublishedSlots() throws Exception {
+    int[] shared = new int[GameConstants.SHARED_ARRAY_SIZE];
+    World king0 = new World(UnitType.RAT_KING, shared);
+    king0.location = new MapLocation(2, 2);
+    king0.round = 100;
+    KingSignal.publishAtSlot(king0.rc, 0);
+
+    World king1 = new World(UnitType.RAT_KING, shared);
+    king1.location = new MapLocation(20, 20);
+    king1.round = 100;
+    int claimed = KingSignal.claimSecondarySlot(king1.rc);
+    assertEquals(1, claimed);
+    KingSignal.publishAtSlot(king1.rc, claimed);
+
+    // Worker at (18, 19) is closer to king1 (20, 20) than king0 (2, 2); add king1 to robots
+    // because (20, 20) lies inside the worker's EAST vision cone (local validation checks it).
+    World nearKing1 = new World(UnitType.BABY_RAT, shared);
+    nearKing1.location = new MapLocation(18, 19);
+    nearKing1.round = 101;
+    nearKing1.robots.add(robot(Team.A, UnitType.RAT_KING, king1.location));
+    assertEquals(king1.location, KingSignal.read(nearKing1.rc));
+
+    // Worker at (3, 4) is closer to king0 (2, 2).
+    World nearKing0 = new World(UnitType.BABY_RAT, shared);
+    nearKing0.location = new MapLocation(3, 4);
+    nearKing0.round = 101;
+    assertEquals(king0.location, KingSignal.read(nearKing0.rc));
+
+    // otherKingNear excludes own slot and detects the other king within radiusSquared.
+    assertTrue(KingSignal.otherKingNear(king1.rc, new MapLocation(4, 4), 1, 36));
+    assertFalse(KingSignal.otherKingNear(king1.rc, new MapLocation(20, 20), 1, 36));
+    assertEquals(king0.location, KingSignal.nearestOtherKing(king1.rc, 1));
+
+    // Clearing slot 1 causes readers to fall back to king0 immediately.
+    KingSignal.clearSlot(king1.rc, 1);
+    assertEquals(king0.location, KingSignal.read(nearKing1.rc));
+  }
+
+  @Test
+  public void secondarySlotsRejectFullInvalidDeadAndTornRallySnapshots() throws Exception {
+    int[] shared = new int[GameConstants.SHARED_ARRAY_SIZE];
+    World king = new World(UnitType.RAT_KING, shared);
+    king.round = 100;
+    king.location = new MapLocation(4, 4);
+    KingSignal.publishAtSlot(king.rc, 0);
+    for (int slot = 1; slot < KingSignal.MAX_KING_SLOTS; slot++) {
+      assertEquals(slot, KingSignal.claimSecondarySlot(king.rc));
+      king.location = new MapLocation(4 + slot * 3, 4);
+      KingSignal.publishAtSlot(king.rc, slot);
+    }
+    assertEquals("All 4 secondary slots fresh returns -1", -1,
+        KingSignal.claimSecondarySlot(king.rc));
+
+    // Invalid slot bounds throw IllegalArgumentException.
+    try {
+      KingSignal.publishAtSlot(king.rc, -1);
+      fail("Expected IllegalArgumentException for slot -1");
+    } catch (IllegalArgumentException expected) {
+      // expected
+    }
+    try {
+      KingSignal.clearSlot(king.rc, KingSignal.MAX_KING_SLOTS);
+      fail("Expected IllegalArgumentException for slot MAX_KING_SLOTS");
+    } catch (IllegalArgumentException expected) {
+      // expected
+    }
+
+    // Dead secondary king in vision is rejected and reader falls back to king 0.
+    int[] shared2 = new int[GameConstants.SHARED_ARRAY_SIZE];
+    World k0 = new World(UnitType.RAT_KING, shared2);
+    k0.location = new MapLocation(2, 2);
+    k0.round = 100;
+    KingSignal.publishAtSlot(k0.rc, 0);
+    World k1 = new World(UnitType.RAT_KING, shared2);
+    k1.location = new MapLocation(12, 10);
+    k1.round = 100;
+    KingSignal.publishAtSlot(k1.rc, 1);
+    World worker = new World(UnitType.BABY_RAT, shared2);
+    worker.location = new MapLocation(10, 10); // (12, 10) is in EAST vision cone, with no king robot
+    worker.round = 100;
+    assertEquals("Visible empty secondary slot falls back to king 0",
+        k0.location, KingSignal.read(worker.rc));
+
+    // Tear-safe publishRally and readRally: pause during read returns null, out-of-bounds null.
+    KingSignal.publishRally(k0.rc, new MapLocation(5, 6));
+    assertEquals(new MapLocation(5, 6), KingSignal.readRally(worker.rc));
+    World paused = new World(UnitType.BABY_RAT, shared2);
+    paused.pauseAfterReads = 1;
+    assertNull("Paused rally read rejects cross-round snapshot", KingSignal.readRally(paused.rc));
+    shared2[5] = 25; // x = 24 >= mapWidth 24
+    assertNull("Out-of-bounds rally returns null", KingSignal.readRally(worker.rc));
+
+    // clearSecondKing immediately clears SECOND_KING_SLOT.
+    KingSignal.publishSecondKing(k1.rc);
+    assertTrue(KingSignal.secondKingAlive(worker.rc));
+    KingSignal.clearSecondKing(k0.rc);
+    assertFalse(KingSignal.secondKingAlive(worker.rc));
+  }
+
+  @Test
+  public void earlyPromotionCounterPreservesKingCoordinatesAndRevokesOldRally() throws Exception {
+    int[] shared = new int[GameConstants.SHARED_ARRAY_SIZE];
+    World king = new World(UnitType.RAT_KING, shared);
+    for (int slot = 1; slot < KingSignal.MAX_KING_SLOTS; slot++) {
+      KingSignal.publishAtSlot(king.rc, slot);
+    }
+    int[] before = shared.clone();
+    for (int promotion = 1; promotion <= 2; promotion++) {
+      KingSignal.publishPromotionFunding(king.rc, true);
+      KingSignal.publishRally(king.rc, new MapLocation(5, 5));
+      assertTrue(KingSignal.earlyPromotionAvailable(king.rc));
+      KingSignal.recordPromotion(king.rc);
+      assertEquals(promotion, shared[20]);
+      assertFalse(KingSignal.promotionFunded(king.rc));
+      assertNull(KingSignal.readRally(king.rc));
+      for (int index = 8; index < 20; index++) {
+        assertEquals("King coordinate slot " + index, before[index], shared[index]);
+      }
+    }
+    assertFalse(KingSignal.earlyPromotionAvailable(king.rc));
+    // A dead king or late promotion must not erase the lifetime early budget.
+    KingSignal.clearSlot(king.rc, 1);
+    KingSignal.recordLatePromotion(king.rc);
+    assertFalse(KingSignal.earlyPromotionAvailable(king.rc));
+  }
+
   private static int[] publishHome(MapLocation home, int round) throws Exception {
     int[] shared = new int[GameConstants.SHARED_ARRAY_SIZE];
     World king = new World(UnitType.RAT_KING, shared);

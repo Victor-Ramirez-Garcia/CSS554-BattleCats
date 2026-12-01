@@ -122,11 +122,10 @@ public class RatKingTest {
     assertEquals(world.location.x, world.shared[0]);
     assertEquals(53, world.shared[2]);
 
-    world.shared[0] = 3;
     world.round = 106;
-    world.shared[2] = 54;
     king.takeTurn(world.rc);
     assertEquals("The new owner keeps publishing", world.location.x, world.shared[0]);
+    assertEquals(54, world.shared[2]);
   }
 
     @Test
@@ -375,6 +374,89 @@ public class RatKingTest {
                 null);
     }
 
+  @Test
+    public void primaryKingPublishesEarlyRallyWhenFundedRichAndSafe() throws Exception {
+    World world = world();
+    RatKing king = new RatKing();
+    world.bank = 1600;
+    world.ratCost = 40;
+    world.buildable = false; // prevent births from draining bank during the 100-turn warmup
+    for (int t = 1; t <= 120; t++) {
+      world.round = t;
+      world.bank += 5; // +5/turn -> 100-turn surplus = 500 >= 300 (canFeedAnotherKing = true)
+      king.takeTurn(world.rc);
+    }
+    assertTrue("Early rally published by round 120 when funded, rich, and ratCost >= 40",
+        world.shared[5] > 0 && world.shared[6] > 0);
+    // A second king does not stop gathering for Sprint 4's third living king.
+    world.round = 121;
+    world.shared[7] = 121 / 2 + 1;
+    world.shared[3] = 1;
+    world.shared[20] = 1;
+    king.takeTurn(world.rc);
+    assertTrue("Second early formation remains enabled", world.shared[5] > 0);
+    MapLocation occupied = new MapLocation(world.shared[5] - 1, world.shared[6] - 1);
+    world.shared[8] = occupied.x;
+    world.shared[9] = occupied.y;
+    world.shared[10] = 121 / 2 + 1;
+    king.takeTurn(world.rc);
+    assertTrue("Publishes a replacement rally", world.shared[5] > 0 && world.shared[6] > 0);
+    MapLocation replacement = new MapLocation(world.shared[5] - 1, world.shared[6] - 1);
+    assertTrue("New rally cannot overlap an existing king's 3x3 footprint",
+        replacement.distanceSquaredTo(occupied) > 8);
+
+    world.round = 122;
+    world.shared[20] = 2;
+    king.takeTurn(world.rc);
+    assertEquals(0, world.shared[5]);
+    assertEquals(0, world.shared[6]);
+  }
+
+  @Test
+  public void secondaryKingTakeoverClearsOldSlotAndSecondKingStamp() throws Exception {
+    World world = world();
+    RatKing king2 = new RatKing();
+    world.round = 200;
+    world.shared[0] = 3;
+    world.shared[1] = 4;
+    world.shared[2] = 200 / 2 + 1; // King 0 is fresh
+    king2.takeTurn(world.rc);
+    assertEquals(200 / 2 + 1, world.shared[10]); // claimed slot 1
+    assertEquals(200 / 2 + 1, world.shared[7]); // stamped SECOND_KING_SLOT
+
+    // King 0 dies; 4 rounds later slot 0 is stale -> King 2 takes over slot 0 and clears slot 1 & 7.
+    world.round = 204;
+    king2.takeTurn(world.rc);
+    assertEquals(world.location.x, world.shared[0]);
+    assertEquals(204 / 2 + 1, world.shared[2]);
+    assertEquals("Old secondary slot stamp must be cleared on takeover", 0, world.shared[10]);
+    assertEquals("SECOND_KING_SLOT must be cleared when no other king exists", 0, world.shared[7]);
+  }
+
+  @Test
+  public void returningSecondaryDoesNotOverwriteAnotherKingsFreshSlot() throws Exception {
+    World original = world();
+    original.round = 200;
+    original.shared[2] = 101;
+    RatKing king = new RatKing();
+    king.takeTurn(original.rc);
+    assertEquals(101, original.shared[10]);
+
+    original.round = 204;
+    original.shared[2] = 103; // The primary still publishes separately.
+    original.shared[8] = 18;
+    original.shared[9] = 18;
+    original.shared[10] = 103; // Another king reclaimed the stale secondary slot.
+    king.takeTurn(original.rc);
+
+    assertEquals(18, original.shared[8]);
+    assertEquals(18, original.shared[9]);
+    assertEquals(103, original.shared[10]);
+    assertEquals(original.location.x, original.shared[11]);
+    assertEquals(original.location.y, original.shared[12]);
+    assertEquals(103, original.shared[13]);
+  }
+
     private static World world(RobotInfo... robots) {
         World world = new World();
         Collections.addAll(world.robots, robots);
@@ -443,6 +525,9 @@ public class RatKingTest {
                             <= GameConstants.RAT_KING_ATTACK_DISTANCE_SQUARED;
                 }
                 case "attack": bites.add((MapLocation) args[0]); return null;
+                case "getMapWidth":
+                case "getMapHeight":
+                    return 30;
                 case "onTheMap": {
                     MapLocation at = (MapLocation) args[0];
                     return at.x >= 0 && at.y >= 0 && at.x < 30 && at.y < 30;

@@ -1,6 +1,7 @@
 package battlecats;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import battlecode.common.Direction;
@@ -53,22 +54,56 @@ public class BabyRatTest {
   }
 
   @Test
-  public void aTeamPromotesAtMostOneBabyRatPerGame() throws Exception {
-    // SPEC: Team policy: one extra king per game; the new king records it in shared memory.
-    // VALUE: The promoted rat writes the flag, and a later rat in a valid square stays a worker.
-    // SCENARIO: The first rat promotes; a second rat with a fresh valid square then takes a turn.
-    // PREVENTS: Repeated promotions starving every king, as uncapped promotion did on minimaze.
-    World first = validWorld();
-    new BabyRat(1).takeTurn(first.rc);
-    assertEquals(1, first.upgrades);
-    assertEquals(1, first.shared[3]);
+  public void twoEarlyPromotionsAreAllowedButAThirdSpendsNothing() throws Exception {
+    int[] shared = validWorld().shared;
+    for (int attempt = 1; attempt <= 3; attempt++) {
+      World world = validWorld();
+      System.arraycopy(shared, 0, world.shared, 0, shared.length);
+      world.fundPromotionAt(world.round);
+      if (attempt > 1) {
+        world.shared[7] = world.round / 2 + 1; // a second king is already alive
+      }
+      new BabyRat(attempt).takeTurn(world.rc);
+      assertEquals("Promotion attempt " + attempt, attempt <= 2 ? 1 : 0, world.upgrades);
+      assertEquals(attempt <= 2 ? 350 : 400, world.cheese);
+      assertEquals(Math.min(attempt, 2), world.shared[20]);
+      shared = world.shared;
+    }
+  }
 
-    World second = validWorld();
-    second.shared[3] = first.shared[3];
-    new BabyRat(2).takeTurn(second.rc);
+  @Test
+  public void legacyEarlyMarkerLeavesRoomForExactlyOneMorePromotion() throws Exception {
+    World world = validWorld();
+    world.shared[3] = 1;
+    new BabyRat(2).takeTurn(world.rc);
+    assertEquals(1, world.upgrades);
+    assertEquals(2, world.shared[20]);
+  }
 
-    assertEquals(0, second.upgrades);
-    assertEquals(400, second.cheese);
+  @Test
+  public void secondPromotionStillNeedsFundingReserveAndAnEngineLegalSquare() throws Exception {
+    Object[][] cases = {
+      {"unfunded", false, 400, false},
+      {"insufficient reserve", true, 349, false},
+      {"engine refuses formation", true, 400, true},
+    };
+    for (Object[] c : cases) {
+      World world = validWorld();
+      world.shared[3] = 1;
+      world.shared[20] = 1;
+      world.shared[7] = world.round / 2 + 1;
+      if (!(boolean) c[1]) {
+        world.shared[4] = 0;
+      }
+      world.cheese = (int) c[2];
+      if ((boolean) c[3]) {
+        world.robots.remove(world.robots.size() - 1);
+      }
+      new BabyRat(2).takeTurn(world.rc);
+      assertEquals((String) c[0], 0, world.upgrades);
+      assertEquals((String) c[0], (int) c[2], world.cheese);
+      assertEquals((String) c[0], 1, world.shared[20]);
+    }
   }
 
   @Test
@@ -293,6 +328,107 @@ public class BabyRatTest {
     }
   }
 
+  @Test
+  public void nearbyEmptyWorkersRallyForEarlyKingAndLockIntoThreeByThreeSquare() throws Exception {
+    // Nearby empty worker rallies when funded, no 2nd king, and within EARLY_RALLY_RANGE_SQUARED.
+    World near = new World();
+    near.round = 200;
+    near.cheese = 1500;
+    near.fundPromotionAt(200);
+    MapLocation rally = new MapLocation(CENTER.x + 4, CENTER.y);
+    near.shared[5] = rally.x + 1;
+    near.shared[6] = rally.y + 1;
+    new BabyRat(1, false).takeTurn(near.rc);
+    assertTrue("Nearby empty non-fighter joins early rally",
+        near.indicators.stream().anyMatch(t -> t.startsWith("RALLY for early king")));
+
+    // Distant worker (> 15 tiles away) ignores early rally and keeps foraging.
+    World far = new World();
+    far.round = 200;
+    far.cheese = 1500;
+    far.fundPromotionAt(200);
+    far.shared[5] = CENTER.x + 17;
+    far.shared[6] = CENTER.y + 1;
+    new BabyRat(1, false).takeTurn(far.rc);
+    assertFalse("Far-field worker (> 15 tiles) keeps foraging instead of joining early rally",
+        far.indicators.stream().anyMatch(t -> t.startsWith("RALLY")));
+
+    // Worker already on the edge of the 3x3 holds position when center is occupied (no orbit-out).
+    World inSquare = new World();
+    inSquare.round = 200;
+    inSquare.cheese = 1500;
+    inSquare.movementReady = true;
+    inSquare.shared[0] = 5;
+    inSquare.shared[1] = 10;
+    inSquare.shared[2] = 200 / 2 + 1; // King 0 is known so scanningForHome is false
+    inSquare.fundPromotionAt(200);
+    MapLocation occupiedCenter = CENTER.add(Direction.EAST);
+    inSquare.robots.add(robot(UnitType.BABY_RAT, Team.A, occupiedCenter));
+    inSquare.shared[5] = occupiedCenter.x + 1;
+    inSquare.shared[6] = occupiedCenter.y + 1;
+    new BabyRat(1, false).takeTurn(inSquare.rc);
+    assertTrue("Worker inside 3x3 actively runs RALLY (not scanForHome)",
+        inSquare.indicators.stream().anyMatch(t -> t.startsWith("RALLY for early king")));
+    assertEquals("Worker inside 3x3 holds position instead of wall-following out",
+        CENTER, inSquare.location);
+
+    // Worker inside 3x3 steps onto the center tile when the center is open.
+    World openCenter = new World();
+    openCenter.round = 200;
+    openCenter.cheese = 1500;
+    openCenter.movementReady = true;
+    openCenter.shared[0] = 5;
+    openCenter.shared[1] = 10;
+    openCenter.shared[2] = 200 / 2 + 1;
+    openCenter.fundPromotionAt(200);
+    openCenter.shared[5] = occupiedCenter.x + 1;
+    openCenter.shared[6] = occupiedCenter.y + 1;
+    new BabyRat(1, false).takeTurn(openCenter.rc);
+    assertEquals("Worker inside 3x3 steps onto open rally center",
+        occupiedCenter, openCenter.location);
+
+    // Fighter skips early rally (stays on duty) while non-fighter with cargo skips early rally.
+    World fighterWorld = new World();
+    fighterWorld.round = 200;
+    fighterWorld.cheese = 1500;
+    fighterWorld.fundPromotionAt(200);
+    fighterWorld.shared[5] = rally.x + 1;
+    fighterWorld.shared[6] = rally.y + 1;
+    new BabyRat(7, true).takeTurn(fighterWorld.rc);
+    assertFalse("Fighter does not join early rally",
+        fighterWorld.indicators.stream().anyMatch(t -> t.startsWith("RALLY")));
+
+    World carrying = new World();
+    carrying.round = 200;
+    carrying.cheese = 1500;
+    carrying.rawCheese = 10;
+    carrying.fundPromotionAt(200);
+    carrying.shared[5] = rally.x + 1;
+    carrying.shared[6] = rally.y + 1;
+    new BabyRat(1, false).takeTurn(carrying.rc);
+    assertFalse("Worker carrying rawCheese > 0 skips early rally",
+        carrying.indicators.stream().anyMatch(t -> t.startsWith("RALLY")));
+
+    // Rallying worker retreats from an adjacent cat instead of standing still in the 3x3.
+    World catDanger = new World();
+    catDanger.round = 200;
+    catDanger.cheese = 1500;
+    catDanger.movementReady = true;
+    catDanger.shared[0] = 5;
+    catDanger.shared[1] = 10;
+    catDanger.shared[2] = 200 / 2 + 1;
+    catDanger.fundPromotionAt(200);
+    catDanger.shared[5] = occupiedCenter.x + 1;
+    catDanger.shared[6] = occupiedCenter.y + 1;
+    catDanger.robots.add(robot(UnitType.BABY_RAT, Team.A, occupiedCenter));
+    catDanger.robots.add(new RobotInfo(
+        900, Team.NEUTRAL, UnitType.CAT, 4000, CENTER.add(Direction.NORTH),
+        Direction.SOUTH, 0, 0, null));
+    new BabyRat(1, false).takeTurn(catDanger.rc);
+    assertTrue("Rallying worker retreats away from adjacent cat",
+        catDanger.location.y < CENTER.y);
+  }
+
   private static World validWorld() {
     World world = new World();
     world.fundPromotionAt(world.round);
@@ -326,13 +462,16 @@ public class BabyRatTest {
     Direction facing = Direction.NORTH;
     final List<MapLocation> bites = new ArrayList<>();
     final List<String> indicators = new ArrayList<>();
+    MapLocation location = CENTER;
+    boolean movementReady;
+    int rawCheese;
     int health = 100;
 
     @Override
     public Object invoke(Object proxy, Method method, Object[] args) {
       String name = method.getName();
       switch (name) {
-        case "getLocation": return CENTER;
+        case "getLocation": return location;
         case "getTeam": return Team.A;
         case "getType": return upgrades > 0 ? UnitType.RAT_KING : UnitType.BABY_RAT;
         case "readSharedArray": return shared[(Integer) args[0]];
@@ -343,7 +482,7 @@ public class BabyRatTest {
         case "getRoundNum": return round;
         case "getMapWidth":
         case "getMapHeight": return 30;
-        case "getRawCheese": return 0;
+        case "getRawCheese": return rawCheese;
         case "getGlobalCheese": return cheese;
         case "getAllCheese": return cheese;
         case "isBeingCarried":
@@ -357,6 +496,26 @@ public class BabyRatTest {
           bites.add((MapLocation) args[0]);
           return null;
         case "isActionReady": return true;
+        case "isMovementReady": return movementReady;
+        case "canMove": {
+          if (!movementReady) {
+            return false;
+          }
+          MapLocation next = location.add((Direction) args[0]);
+          if (walls.contains(next) || dirt.contains(next)) {
+            return false;
+          }
+          for (RobotInfo r : robots) {
+            if (r.getLocation().equals(next)) {
+              return false;
+            }
+          }
+          return true;
+        }
+        case "move":
+          location = location.add((Direction) args[0]);
+          movementReady = false;
+          return null;
         case "getActionCooldownTurns": return 0;
         case "senseNearbyRobots": return robots.toArray(new RobotInfo[0]);
         case "senseNearbyMapInfos": return mapInfos();

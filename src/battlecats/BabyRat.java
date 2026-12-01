@@ -54,6 +54,8 @@ public class BabyRat {
   // than two. Experiment: from round 1850 workers gather at the king so a second king forms
   // before the end; 3mice promotes at 1950 and won every long game 2 kings to 1.
   static final int LATE_PROMOTION_ROUND = 1850;
+  // Within 15 tiles, empty workers can reach a rally while distant workers keep mining.
+  private static final int EARLY_RALLY_RANGE_SQUARED = 225;
   // Engine rule: matches end after round 2000.
   private static final int LAST_ROUND = 2000;
   private final Navigation navigation;
@@ -116,6 +118,9 @@ public class BabyRat {
     boolean toppingUp = shouldTopUp(rc, observations);
     boolean returning = rc.getRawCheese() >= RETURN_CHEESE_THRESHOLD && !toppingUp;
     boolean scanningForHome = kingLocation == null && homeScans < 4;
+    if (tryRallyForKing(rc, observations, returning, toppingUp)) {
+      return;
+    }
     if (!returning && !scanningForHome && !toppingUp) {
       findCheese(rc);
     }
@@ -143,22 +148,6 @@ public class BabyRat {
     //don't interrupt if we're currently attacking
     if (!scanningForHome && catTactics.engage(rc, observations)) {
       return;
-    }
-    // Late in the game, gather at the king so seven workers can share a 3x3 and promote.
-    // Rally only when a promotion can succeed: the bank pays for it, no second king is alive
-    // (the engine refuses a third after round 1200) and the king found a passable square.
-    if (!returning && !toppingUp && isLatePromotionWindow(rc)
-        && !KingSignal.latePromotionRecorded(rc)
-        && lateKingAffordable(rc) && !KingSignal.secondKingAlive(rc)) {
-      MapLocation rally = KingSignal.readRally(rc);
-      if (rally != null) {
-        if (!tryBiteEnemyRat(rc, observations)) {
-          CatTactics.tryBite(rc, observations);
-        }
-        navigation.moveToward(rc, rally);
-        rc.setIndicatorString("RALLY for late king at " + rally);
-        return;
-      }
     }
     // After a betrayal, empty workers close on enemy rats together instead of collecting past them.
     if (!scanningForHome && !returning && !pickedUp && engageEnemyRats(rc, observations)) {
@@ -272,11 +261,84 @@ public class BabyRat {
   //PRIVATE METHODS
 
   /**
+   * Moves toward King 0's published rally square for a funded early king or a late tiebreak king. Workers inside the 3x3 step onto an open center (promoting immediately if legal) or hold
+   * position instead of wall-following back out, while still evading cats and yielding early
+   * rallies to visible enemy rats after cooperation.
+   */
+  private boolean tryRallyForKing(
+      RobotController rc, RobotInfo[] observations, boolean returning, boolean toppingUp)
+      throws GameActionException {
+    if (returning || toppingUp) {
+      return false;
+    }
+    boolean late = isLatePromotionWindow(rc);
+    if (late) {
+      if (KingSignal.latePromotionRecorded(rc) || KingSignal.secondKingAlive(rc)
+          || !lateKingAffordable(rc)) {
+        return false;
+      }
+    } else {
+      if (fighter
+          || rc.getRawCheese() > 0
+          || rc.getRoundNum() > GameConstants.RAT_KING_CUTOFF_ROUND
+          || !KingSignal.earlyPromotionAvailable(rc)
+          || !KingSignal.promotionFunded(rc)
+          || (!rc.isCooperation() && hasVisibleEnemyRat(rc, observations))
+          || !FoodBudget.canSpend(
+              rc.getGlobalCheese(), GameConstants.RAT_KING_UPGRADE_CHEESE_COST)) {
+        return false;
+      }
+    }
+    MapLocation rally = KingSignal.readRally(rc);
+    if (rally == null) {
+      return false;
+    }
+    MapLocation here = rc.getLocation();
+    if (!late && here.distanceSquaredTo(rally) > EARLY_RALLY_RANGE_SQUARED) {
+      return false;
+    }
+    if (!tryBiteEnemyRat(rc, observations)) {
+      CatTactics.tryBite(rc, observations);
+    }
+    if (CatTactics.retreat(rc, observations, rally)) {
+      return true;
+    }
+    int cheb = Math.max(Math.abs(here.x - rally.x), Math.abs(here.y - rally.y));
+    if (cheb <= 1) {
+      // Lock into the 3x3 promotion square; step onto center if open and promote immediately if
+      // seven allies now fill the square, otherwise hold position instead of wall-following out.
+      if (!here.equals(rally) && rc.isMovementReady()) {
+        Direction toCenter = here.directionTo(rally);
+        if (rc.canMove(toCenter)) {
+          rc.move(toCenter);
+          if (tryBecomeRatKing(rc)) {
+            return true;
+          }
+        }
+      }
+    } else {
+      navigation.moveToward(rc, rally);
+    }
+    rc.setIndicatorString("RALLY for " + (late ? "late" : "early") + " king at " + rally);
+    return true;
+  }
+
+  private static boolean hasVisibleEnemyRat(RobotController rc, RobotInfo[] observations) {
+    Team enemy = rc.getTeam().opponent();
+    for (RobotInfo robot : observations) {
+      if (robot.getTeam() == enemy && robot.getType() == UnitType.BABY_RAT) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
    * Becomes a Rat King when the engine allows it here. The engine owns the legality rules: seven
    * of our Baby Rats in this 3x3 counting this one, every tile on the map and passable, no cat or
    * Rat King in it, and the team king cap. It absorbs the other rats in the square.
-   * Policy, not engine rules: at most one promotion per game, none after round 1200, keep the
-   * spending reserve, and only while a king reports income that could feed another king. Every
+   * Policy, not engine rules: at most two early promotions per game, through round 1200. Keep the
+   * spending reserve and require recent surplus income. The late tiebreak is separate. Every
    * king eats food each round and runs its own spawn budget, and each promotion turns seven
    * workers into one king. In the 7-map comparison against team main e82c077, promotion without
    * the income check starved every king on minimaze and safelycontained, even when capped at one.
@@ -287,7 +349,7 @@ public class BabyRat {
     }
     if (rc.getRoundNum() > GameConstants.RAT_KING_CUTOFF_ROUND
         || !FoodBudget.canSpend(rc.getGlobalCheese(), GameConstants.RAT_KING_UPGRADE_CHEESE_COST)
-        || KingSignal.promotionRecorded(rc)
+        || !KingSignal.earlyPromotionAvailable(rc)
         || !KingSignal.promotionFunded(rc)
         || !rc.canBecomeRatKing()) {
       return false;
@@ -309,7 +371,7 @@ public class BabyRat {
   }
 
   /**
-   * Promotes regardless of the income signal and the one-per-game policy; the engine refuses
+   * Promotes regardless of the income signal and the early promotion budget; the engine refuses
    * once we already have two kings. The bank must still feed two kings until the last round.
    */
   private boolean tryLatePromotion(RobotController rc) throws GameActionException {
