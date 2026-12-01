@@ -12,13 +12,17 @@ public class Navigation {
     //PUBLIC VARS
 
     //PRIVATE VARS
+    // Experimental bound: long enough to clear walls on maze maps (e.g. minimaze, pipes,
+    // safelycontained) before flipping wall-hug direction to escape deep dead ends.
+    private static final int MAX_WALL_STEPS = 48;
     private final Random random;
-    private final boolean clockwise;
+    private boolean clockwise;
     private MapLocation destination;
     private MapLocation waypoint;
     private int waypointRound;
     private boolean followingWall;
     private Direction wallDirection;
+    private MapLocation blockedTile;
     private int hitDistance;
     private int wallSteps;
 
@@ -62,18 +66,29 @@ public class Navigation {
         if (!target.equals(destination)) {
             destination = target;
             followingWall = false;
+            blockedTile = null;
             wallSteps = 0;
         }
-        // Moving robots are temporary obstacles. Periodically retry the direct
-        // route instead of circling forever around a blockage that has gone away.
-        if (followingWall && wallSteps >= 8) {
+        // If wall-following ran too long without closing in, flip hug side and retry direct.
+        if (followingWall && wallSteps >= MAX_WALL_STEPS) {
             followingWall = false;
+            blockedTile = null;
             wallSteps = 0;
+            clockwise = !clockwise;
         }
         Direction direct = here.directionTo(target);
         int distance = here.distanceSquaredTo(target);
-        if ((!followingWall || distance < hitDistance) && rc.canMove(direct)) {
+        // Leave wall-following when strictly closer with a clear direct step, or when the
+        // specific tile that triggered wall-following is now visible and clear (temporary robot
+        // traffic moved away, or obstacle was dug), or when surrounded by open space (lost wall).
+        boolean clearedTemporaryBlock = followingWall
+                && rc.canMove(direct)
+                && (tileNowClear(rc, blockedTile) || allNeighborsOpen(rc));
+        if ((!followingWall || distance < hitDistance || clearedTemporaryBlock)
+                && rc.canMove(direct)) {
             followingWall = false;
+            blockedTile = null;
+            wallSteps = 0;
             step(rc, direct);
             return;
         }
@@ -81,20 +96,51 @@ public class Navigation {
             followingWall = true;
             hitDistance = distance;
             wallDirection = direct;
+            blockedTile = here.add(direct);
             wallSteps = 0;
         }
         Direction candidate = wallDirection;
+        boolean hitMapEdge = false;
         for (int i = 0; i < 8; i++) {
-            if (rc.canMove(candidate)) {
+            MapLocation next = here.add(candidate);
+            if (!rc.onTheMap(next)) {
+                hitMapEdge = true;
+            } else if (rc.canMove(candidate)) {
+                if (hitMapEdge) {
+                    // Bounced off a map boundary while hugging a wall: flip direction so we
+                    // route around the opposite side instead of tracing the whole map border.
+                    clockwise = !clockwise;
+                    followingWall = false;
+                    blockedTile = null;
+                    wallSteps = 0;
+                } else {
+                    wallSteps++;
+                    wallDirection = clockwise
+                            ? candidate.rotateLeft().rotateLeft()
+                            : candidate.rotateRight().rotateRight();
+                }
                 step(rc, candidate);
-                wallSteps++;
-                wallDirection = clockwise
-                        ? candidate.rotateLeft().rotateLeft()
-                        : candidate.rotateRight().rotateRight();
                 return;
             }
             candidate = clockwise ? candidate.rotateRight() : candidate.rotateLeft();
         }
+    }
+
+    private static boolean tileNowClear(RobotController rc, MapLocation tile)
+            throws GameActionException {
+        return tile != null
+                && rc.canSenseLocation(tile)
+                && rc.senseMapInfo(tile).isPassable()
+                && rc.senseRobotAtLocation(tile) == null;
+    }
+
+    private static boolean allNeighborsOpen(RobotController rc) {
+        for (Direction dir : Direction.allDirections()) {
+            if (dir != Direction.CENTER && !rc.canMove(dir)) {
+                return false;
+            }
+        }
+        return true;
     }
 
 
