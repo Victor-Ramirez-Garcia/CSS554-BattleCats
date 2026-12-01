@@ -16,35 +16,78 @@ public class RatKing {
   //PRIVATE VARS
   private final FoodBudget foodBudget = new FoodBudget();
   private int spawned;
-  // Set once this king publishes; a second king publishes only after the owner's signal lapses.
-  private boolean ownsSignal;
-  // Late-game rally centre chosen by this king, reused while it stays passable.
+  // Policy: allow time to observe income and reserve 30 rounds to finish before the cutoff.
+  private static final int EARLY_RALLY_MIN_ROUND = 120;
+  private static final int EARLY_RALLY_MAX_ROUND = GameConstants.RAT_KING_CUTOFF_ROUND - 30;
+  // Keep a cash buffer and at least 12 workers before absorbing seven in a formation.
+  private static final int EARLY_RALLY_MIN_BANK = 1400;
+  private static final int EARLY_RALLY_MIN_RAT_COST =
+      GameConstants.BUILD_ROBOT_BASE_COST + 3 * GameConstants.BUILD_ROBOT_COST_INCREASE;
+  private int kingSlot = -1;
+  // Rally centre chosen by this king, reused while it stays passable.
   private MapLocation rally;
 
   //PUBLIC METHODS
   /** Runs the king's food accounting, combat, evasion, spawning, and signaling for one turn. */
   public void takeTurn(RobotController rc) throws GameActionException {
     foodBudget.observeStart(rc.getGlobalCheese());
+    if (kingSlot < 0) {
+      kingSlot = !KingSignal.homeIsFresh(rc) ? 0 : KingSignal.claimSecondarySlot(rc);
+    }
     rc.setIndicatorString("KING spawned=" + spawned);
     if (!biteEnemyRat(rc)) {
       CatTactics.tryBite(rc, rc.senseNearbyRobots(-1, Team.NEUTRAL));
     }
-    avoidEnemyThreats(rc);
+    List<RobotInfo> threats = senseThreats(rc);
+    avoidEnemyThreats(rc, threats);
     spawnRat(rc);
-    if (ownsSignal || !KingSignal.homeIsFresh(rc)) {
-      ownsSignal = true;
+    if (kingSlot == 0 || !KingSignal.homeIsFresh(rc)) {
+      takeOverSlotZero(rc);
       KingSignal.publish(rc);
       KingSignal.publishPromotionFunding(rc, foodBudget.canFeedAnotherKing());
-      if (rc.getRoundNum() >= BabyRat.LATE_PROMOTION_ROUND) {
+      if (shouldPublishRally(rc, threats)) {
         KingSignal.publishRally(rc, chooseRally(rc));
+      } else {
+        KingSignal.publishRally(rc, null);
       }
     } else {
+      if (kingSlot < 1) {
+        kingSlot = KingSignal.claimSecondarySlot(rc);
+      }
+      if (kingSlot >= 1) {
+        KingSignal.publishAtSlot(rc, kingSlot);
+      }
       KingSignal.publishSecondKing(rc);
     }
     foodBudget.finishTurn(rc.getGlobalCheese());
   }
 
   //PRIVATE METHODS
+  private void takeOverSlotZero(RobotController rc) throws GameActionException {
+    if (kingSlot > 0) {
+      KingSignal.clearSlot(rc, kingSlot);
+      if (KingSignal.nearestOtherKing(rc, 0) == null) {
+        KingSignal.clearSecondKing(rc);
+      }
+    }
+    kingSlot = 0;
+  }
+
+  private boolean shouldPublishRally(RobotController rc, List<RobotInfo> threats)
+      throws GameActionException {
+    int round = rc.getRoundNum();
+    if (round >= BabyRat.LATE_PROMOTION_ROUND) {
+      return !KingSignal.latePromotionRecorded(rc) && !KingSignal.secondKingAlive(rc);
+    }
+    return round >= EARLY_RALLY_MIN_ROUND
+        && round <= EARLY_RALLY_MAX_ROUND
+        && threats.isEmpty()
+        && KingSignal.earlyPromotionAvailable(rc)
+        && foodBudget.canFeedAnotherKing()
+        && rc.getGlobalCheese() >= EARLY_RALLY_MIN_BANK
+        && rc.getCurrentRatCost() >= EARLY_RALLY_MIN_RAT_COST;
+  }
+
   /**
    * After cooperation ends, bites the weakest enemy rat in reach. Engine rule: a king bites up to
    * distance squared 8 and sees all around; 3mice fights at the mines next to our king, where our
@@ -70,26 +113,41 @@ public class RatKing {
   }
 
   /**
-   * Picks the centre of a fully passable 3x3 three tiles from this king, so its square never
-   * overlaps the king's own 3x3 (an engine refusal). Keeps a valid choice to avoid re-sensing.
+   * Picks the centre of a fully passable 3x3 three tiles from this king, preferring the square
+   * closest to the map center so a promoted king starts on the forward side. Keeps a valid choice
+   * while it remains three tiles away and passable.
    */
   private MapLocation chooseRally(RobotController rc) throws GameActionException {
-    if (rally != null && passableSquare(rc, rally)) {
+    MapLocation here = rc.getLocation();
+    if (rally != null
+        && Math.max(Math.abs(here.x - rally.x), Math.abs(here.y - rally.y)) == 3
+        && rallySquareAvailable(rc, rally)) {
       return rally;
     }
-    MapLocation here = rc.getLocation();
+    MapLocation mapCenter = new MapLocation(rc.getMapWidth() / 2, rc.getMapHeight() / 2);
     rally = null;
+    int bestDist = Integer.MAX_VALUE;
     for (Direction direction : Direction.allDirections()) {
       if (direction == Direction.CENTER) {
         continue;
       }
       MapLocation centre = here.translate(3 * direction.dx, 3 * direction.dy);
-      if (passableSquare(rc, centre)) {
-        rally = centre;
-        break;
+      if (rallySquareAvailable(rc, centre)) {
+        int dist = centre.distanceSquaredTo(mapCenter);
+        if (dist < bestDist) {
+          bestDist = dist;
+          rally = centre;
+        }
       }
     }
     return rally;
+  }
+
+  private static boolean rallySquareAvailable(RobotController rc, MapLocation centre)
+      throws GameActionException {
+    // Two 3x3 footprints overlap when their centers differ by at most two in both axes.
+    // Radius squared 8 covers every such offset. Fresh broadcasts avoid an occupied rally.
+    return !KingSignal.otherKingNear(rc, centre, 0, 8) && passableSquare(rc, centre);
   }
 
   private static boolean passableSquare(RobotController rc, MapLocation centre)
@@ -124,8 +182,8 @@ public class RatKing {
   }
 
   /** Moves to the safest legal adjacent location while preserving delivery range to allies. */
-  private void avoidEnemyThreats(RobotController rc) throws GameActionException {
-    List<RobotInfo> threats = senseThreats(rc);
+  private void avoidEnemyThreats(RobotController rc, List<RobotInfo> threats)
+      throws GameActionException {
     if (threats.isEmpty()) return;
 
     List<RobotInfo> allies = senseTeamAllies(rc);
