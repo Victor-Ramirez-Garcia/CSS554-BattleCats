@@ -104,6 +104,7 @@ public class BabyRat {
     RobotInfo[] observations = visibleRobots(rc);
     observations = lookForUnseenAttacker(rc, observations);
 
+    //try to become a king
     if (tryBecomeRatKing(rc)) {
       return;
     }
@@ -118,6 +119,7 @@ public class BabyRat {
     boolean toppingUp = shouldTopUp(rc, observations);
     boolean returning = rc.getRawCheese() >= RETURN_CHEESE_THRESHOLD && !toppingUp;
     boolean scanningForHome = kingLocation == null && homeScans < 4;
+
     if (tryRallyForKing(rc, observations, returning, toppingUp)) {
       return;
     }
@@ -264,6 +266,7 @@ public class BabyRat {
    * Moves toward King 0's published rally square for a funded early king or a late tiebreak king. Workers inside the 3x3 step onto an open center (promoting immediately if legal) or hold
    * position instead of wall-following back out, while still evading cats and yielding early
    * rallies to visible enemy rats after cooperation.
+   * returns false if: bR is returning, toppingUp, late game budegt logic, 
    */
   private boolean tryRallyForKing(
       RobotController rc, RobotInfo[] observations, boolean returning, boolean toppingUp)
@@ -743,6 +746,7 @@ public class BabyRat {
     // Engine rule: a rat can bite only a tile in its vision cone, so face the target first.
     if (!rc.canAttack(target) && rc.canTurn()) {
       rc.turn(here.directionTo(target));
+      //face(rc, target)
     }
     if (!rc.canAttack(target)) {
       return false;

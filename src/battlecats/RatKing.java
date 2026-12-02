@@ -10,6 +10,7 @@ import battlecode.common.Team;
 import battlecode.common.UnitType;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Random;
 
 public class RatKing {
 
@@ -29,24 +30,40 @@ public class RatKing {
   // Rally centre chosen by this king, reused while it stays passable.
   private MapLocation rally;
 
+  //vars for finding new home
+  private final Random random = new Random();
+  private boolean hasFoundNewHome = false;
+  private MapLocation newHome;
+  //Let RatKing navigate
+  private final Navigation navigation = new Navigation(3);
+
   //PUBLIC METHODS
   /** Runs the king's food accounting, combat, evasion, spawning, and signaling for one turn. */
   public void takeTurn(RobotController rc) throws GameActionException {
     foodBudget.observeStart(rc.getGlobalCheese());
     rc.setIndicatorString("KING spawned=" + spawned);
+
+    //try to bite anyenemy rat in range
     if (!biteEnemyRat(rc)) {
       CatTactics.tryBite(rc, rc.senseNearbyRobots(-1, Team.NEUTRAL));
     }
+
+    //avoid enemy threats
     List<RobotInfo> threats = senseThreats(rc);
     avoidEnemyThreats(rc, threats);
+
+    //try to spawn a babyRat
     spawnRat(rc);
+
     // Select or reclaim the slot only when ready to publish. A king that missed turns
     // may find that another king already took its previous slot.
     boolean ownsSlot = kingSlot >= 0 && lastSignalLocation != null
         && KingSignal.ownsSlot(rc, kingSlot, lastSignalStamp, lastSignalLocation);
+    //if you don't have a slot, flag that you need one
     if (!ownsSlot) {
       kingSlot = -1;
     }
+    //
     if (kingSlot == 0 || !KingSignal.homeIsFresh(rc)) {
       takeOverSlotZero(rc);
       publishOwnLocation(rc);
@@ -65,10 +82,96 @@ public class RatKing {
       }
       KingSignal.publishSecondKing(rc);
     }
+
+    //NAVIGATE TOWARDS A NEW HOME
+    //if you're not the 0 slot king, navigate
+    if(kingSlot != 0){
+      //if you were just born, find where to navigate to
+      if(!hasFoundNewHome){
+        newHome = findNewHome(rc);
+      }
+      //navigate there
+      navigation.moveToward(rc, newHome);
+    }
+
     foodBudget.finishTurn(rc.getGlobalCheese());
   }
 
   //PRIVATE METHODS
+
+  //find a map quarter with no friendly kings
+  private MapLocation findNewHome(RobotController rc) throws GameActionException{
+    //generate quareters and flags
+    MapLocation mapCenter = new MapLocation(rc.getMapWidth() / 2, rc.getMapHeight() / 2);
+    boolean topLeft = false;
+    boolean topRight = false;
+    boolean bottomLeft = false;
+    boolean bottomRight = false;
+    
+    int origKingX = rc.readSharedArray(0);
+    int origKingY = rc.readSharedArray(1);
+
+    //quarter flags
+    boolean top = origKingY >= mapCenter.y;
+    boolean left = origKingX <= mapCenter.x;
+
+    //find open quarters
+    topLeft = top && left;
+    topRight = top && !left;
+    bottomLeft = !top && left;
+    bottomRight = !top && !left;
+
+    String[] loc = new String[3];
+    int iter = 0;
+    if (!topLeft){ 
+      loc[iter] = "topLeft";
+      iter += 1;
+    }
+    if (!topRight){ 
+      loc[iter] = "topRight";
+      iter += 1;
+    }
+    if (!bottomRight){ 
+      loc[iter] = "bottomRight";
+      iter += 1;
+    }
+    if (!bottomLeft){ 
+      loc[iter] = "bottomLeft";
+      iter += 1;
+    }
+
+    //choose an empty quarter
+    int choose = random.nextInt(3);
+    String target = loc[choose];
+
+    if (target == "topLeft"){
+      int xTarg = mapCenter.x/2;
+      int yTarg = mapCenter.y + mapCenter.y/2;
+
+      return new MapLocation(xTarg, yTarg);
+    }
+    if (target == "topRight"){
+      int xTarg = mapCenter.x/2 + mapCenter.x;
+      int yTarg = mapCenter.y + mapCenter.y/2;
+
+      return new MapLocation(xTarg, yTarg);
+    }
+    if (target == "bottomLeft"){
+      int xTarg = mapCenter.x/2;
+      int yTarg = mapCenter.y/2;
+
+      return new MapLocation(xTarg, yTarg);
+    }
+    if (target == "bottomRight"){
+      int xTarg = mapCenter.x + mapCenter.x/2;
+      int yTarg = mapCenter.y/2;
+
+      return new MapLocation(xTarg, yTarg);
+    }
+
+    //if no acceptable locations
+    return rc.getLocation();
+  }
   private void publishOwnLocation(RobotController rc) throws GameActionException {
     int round = rc.getRoundNum();
     MapLocation location = rc.getLocation();
