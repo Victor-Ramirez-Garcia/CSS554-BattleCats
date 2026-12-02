@@ -139,7 +139,7 @@ public final class KingSignal {
 
   /**
    * Returns whether any fresh published king other than {@code excludeSlot} is within
-   * {@code radiusSquared} of {@code target}. Used so a second king avoids camping King 1's mine.
+   * {@code radiusSquared} of {@code target}. Used for rally-overlap avoidance.
    */
   public static boolean otherKingNear(
       RobotController rc, MapLocation target, int excludeSlot, int radiusSquared)
@@ -149,6 +149,26 @@ public final class KingSignal {
       if (slot == excludeSlot) {
         continue;
       }
+      MapLocation other = readSlotRaw(rc, slot, round);
+      if (other != null && other.distanceSquaredTo(target) <= radiusSquared) {
+        return rc.getRoundNum() == round;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Returns whether any fresh published king with a lower slot index than {@code mySlot} (or any
+   * published king when {@code mySlot < 0}) is within {@code radiusSquared} of {@code target}.
+   * Asymmetric tie-breaking prevents two secondary kings near the same mine from both abandoning
+   * it.
+   */
+  public static boolean higherPriorityKingNear(
+      RobotController rc, MapLocation target, int mySlot, int radiusSquared)
+      throws GameActionException {
+    int round = rc.getRoundNum();
+    int limit = mySlot < 0 ? MAX_KING_SLOTS : Math.min(mySlot, MAX_KING_SLOTS);
+    for (int slot = 0; slot < limit; slot++) {
       MapLocation other = readSlotRaw(rc, slot, round);
       if (other != null && other.distanceSquaredTo(target) <= radiusSquared) {
         return rc.getRoundNum() == round;

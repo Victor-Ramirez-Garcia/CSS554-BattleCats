@@ -3,6 +3,7 @@ package battlecats;
 import battlecode.common.Direction;
 import battlecode.common.GameActionException;
 import battlecode.common.GameConstants;
+import battlecode.common.MapInfo;
 import battlecode.common.MapLocation;
 import battlecode.common.RobotController;
 import battlecode.common.RobotInfo;
@@ -10,60 +11,97 @@ import battlecode.common.Team;
 import battlecode.common.UnitType;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Random;
 
 public class RatKing {
 
   //PRIVATE VARS
-  private final FoodBudget foodBudget = new FoodBudget();
-  private int spawned;
+  // Engine rule (GameWorld.spawnCheese, 1.2.6): mines spawn cheese within Chebyshev radius 4
+  // (SQ_CHEESE_SPAWN_RADIUS = 4; dx, dy in [-4, 4]).
+  // Untuned experiments:
+  // - MINE_CAMP_CHEBYSHEV = 1 keeps the mine inside the king's pickup footprint (distSq <= 2)
+  //   without requiring exact center alignment (tradeoff vs 0: fewer moves, slightly asymmetric).
+  // - MINE_HARVEST_CHEBYSHEV = 3 chases spawned piles near the mine without pulling the king to
+  //   the Chebyshev-4 outer edge (tradeoff: leaves edge piles to workers to keep the king safe).
+  private static final int MINE_CAMP_CHEBYSHEV = 1;
+  private static final int MINE_HARVEST_CHEBYSHEV = 3;
   // Policy: allow time to observe income and reserve 30 rounds to finish before the cutoff.
   private static final int EARLY_RALLY_MIN_ROUND = 120;
   private static final int EARLY_RALLY_MAX_ROUND = GameConstants.RAT_KING_CUTOFF_ROUND - 30;
-  // Keep a cash buffer and at least 12 workers before absorbing seven in a formation.
+  // Keep a cash buffer and at least 12 workers before absorbing seven in the first formation.
   private static final int EARLY_RALLY_MIN_BANK = 1400;
   private static final int EARLY_RALLY_MIN_RAT_COST =
       GameConstants.BUILD_ROBOT_BASE_COST + 3 * GameConstants.BUILD_ROBOT_COST_INCREASE;
+  // Untuned experiment for Sprint 4's third simultaneous living king: forming a third king raises
+  // upkeep to 6 cheese/round and absorbs 7 more workers. Require bank >= 2000 (>325 rounds of
+  // 3-king upkeep after the 50-cheese upgrade) and ratCost >= 50 (>= 16 babies so 9+ workers
+  // remain active instead of collapsing back to 5). Tradeoff: delays the third king slightly on
+  // mid-income maps in exchange for avoiding workforce starvation.
+  private static final int THIRD_KING_MIN_BANK = 2000;
+  private static final int THIRD_KING_MIN_RAT_COST =
+      GameConstants.BUILD_ROBOT_BASE_COST + 4 * GameConstants.BUILD_ROBOT_COST_INCREASE;
+  // Untuned experiments for multi-king spatial separation:
+  // - OTHER_KING_MINE_EXCLUSION_SQUARED = 24 (< engine MIN_CHEESE_MINE_SPACING_SQUARED = 25)
+  //   prevents secondary kings from camping a higher-priority king's active mine zone while
+  //   keeping distinct mines beyond that radius claimable (asymmetric by slot so two secondary
+  //   kings never mutually abandon the same mine).
+  // - Secondary kings without an unclaimed mine spread toward map center while within r^2 <= 64
+  //   of another king, stopping within r^2 <= 16 of center to avoid walking into enemy territory.
+  private static final int OTHER_KING_MINE_EXCLUSION_SQUARED = 24;
+  private static final int SECOND_KING_SPREAD_RADIUS_SQUARED = 64;
+  private static final int CENTER_STOP_RADIUS_SQUARED = 16;
+
+  private final FoodBudget foodBudget = new FoodBudget();
+  private int spawned;
   private int kingSlot = -1;
   private int lastSignalStamp;
   private MapLocation lastSignalLocation;
   // Rally centre chosen by this king, reused while it stays passable.
   private MapLocation rally;
-
-  //vars for finding new home
-  private final Random random = new Random();
-  private boolean hasFoundNewHome = false;
-  private MapLocation newHome;
-  //Let RatKing navigate
-  private final Navigation navigation = new Navigation(3);
+  // Nearest visible cheese mine the king relocates next to so it can pick up cheese directly.
+  private MapLocation homeMine;
 
   //PUBLIC METHODS
-  /** Runs the king's food accounting, combat, evasion, spawning, and signaling for one turn. */
+  /**
+   * Runs the king's food accounting, mining, combat, evasion, spawning, and signaling for one
+   * turn.
+   */
   public void takeTurn(RobotController rc) throws GameActionException {
     foodBudget.observeStart(rc.getGlobalCheese());
-    rc.setIndicatorString("KING spawned=" + spawned);
-
-    //try to bite anyenemy rat in range
-    if (!biteEnemyRat(rc)) {
-      CatTactics.tryBite(rc, rc.senseNearbyRobots(-1, Team.NEUTRAL));
-    }
-
-    //avoid enemy threats
-    List<RobotInfo> threats = senseThreats(rc);
-    avoidEnemyThreats(rc, threats);
-
-    //try to spawn a babyRat
-    spawnRat(rc);
-
-    // Select or reclaim the slot only when ready to publish. A king that missed turns
-    // may find that another king already took its previous slot.
     boolean ownsSlot = kingSlot >= 0 && lastSignalLocation != null
         && KingSignal.ownsSlot(rc, kingSlot, lastSignalStamp, lastSignalLocation);
-    //if you don't have a slot, flag that you need one
     if (!ownsSlot) {
       kingSlot = -1;
     }
-    //
+    boolean isPrimary = kingSlot == 0 || !KingSignal.homeIsFresh(rc);
+    rc.setIndicatorString("KING spawned=" + spawned + " slot=" + kingSlot);
+    MapInfo[] mapInfos = (homeMine != null && !rc.isMovementReady())
+        ? rc.senseNearbyMapInfos(GameConstants.CHEESE_PICK_UP_RADIUS_SQUARED)
+        : rc.senseNearbyMapInfos();
+    collectAdjacentCheese(rc, mapInfos, isPrimary);
+    if (!biteEnemyRat(rc)) {
+      CatTactics.tryBite(rc, rc.senseNearbyRobots(-1, Team.NEUTRAL));
+    }
+    List<RobotInfo> threats = senseThreats(rc);
+    boolean rallyingNow = isPrimary && shouldPublishRally(rc, threats);
+    MapLocation beforeMove = rc.getLocation();
+    if (!threats.isEmpty()) {
+      avoidEnemyThreats(rc, threats);
+    } else if (!rallyingNow) {
+      // Hold position while rallying so King 0 does not drift and invalidate the rally 3x3.
+      moveTowardMine(rc, mapInfos, isPrimary);
+    }
+    if (!rc.getLocation().equals(beforeMove)) {
+      collectAdjacentCheese(rc,
+          rc.senseNearbyMapInfos(GameConstants.CHEESE_PICK_UP_RADIUS_SQUARED), isPrimary);
+    }
+    spawnRat(rc, threats);
+    // Select or reclaim the slot only when ready to publish. A king that missed turns
+    // may find that another king already took its previous slot.
+    boolean stillOwnsSlot = kingSlot >= 0 && lastSignalLocation != null
+        && KingSignal.ownsSlot(rc, kingSlot, lastSignalStamp, lastSignalLocation);
+    if (!stillOwnsSlot) {
+      kingSlot = -1;
+    }
     if (kingSlot == 0 || !KingSignal.homeIsFresh(rc)) {
       takeOverSlotZero(rc);
       publishOwnLocation(rc);
@@ -82,96 +120,10 @@ public class RatKing {
       }
       KingSignal.publishSecondKing(rc);
     }
-
-    //NAVIGATE TOWARDS A NEW HOME
-    //if you're not the 0 slot king, navigate
-    if(kingSlot != 0){
-      //if you were just born, find where to navigate to
-      if(!hasFoundNewHome){
-        newHome = findNewHome(rc);
-      }
-      //navigate there
-      navigation.moveToward(rc, newHome);
-    }
-
     foodBudget.finishTurn(rc.getGlobalCheese());
   }
 
   //PRIVATE METHODS
-
-  //find a map quarter with no friendly kings
-  private MapLocation findNewHome(RobotController rc) throws GameActionException{
-    //generate quareters and flags
-    MapLocation mapCenter = new MapLocation(rc.getMapWidth() / 2, rc.getMapHeight() / 2);
-    boolean topLeft = false;
-    boolean topRight = false;
-    boolean bottomLeft = false;
-    boolean bottomRight = false;
-    
-    int origKingX = rc.readSharedArray(0);
-    int origKingY = rc.readSharedArray(1);
-
-    //quarter flags
-    boolean top = origKingY >= mapCenter.y;
-    boolean left = origKingX <= mapCenter.x;
-
-    //find open quarters
-    topLeft = top && left;
-    topRight = top && !left;
-    bottomLeft = !top && left;
-    bottomRight = !top && !left;
-
-    String[] loc = new String[3];
-    int iter = 0;
-    if (!topLeft){ 
-      loc[iter] = "topLeft";
-      iter += 1;
-    }
-    if (!topRight){ 
-      loc[iter] = "topRight";
-      iter += 1;
-    }
-    if (!bottomRight){ 
-      loc[iter] = "bottomRight";
-      iter += 1;
-    }
-    if (!bottomLeft){ 
-      loc[iter] = "bottomLeft";
-      iter += 1;
-    }
-
-    //choose an empty quarter
-    int choose = random.nextInt(3);
-    String target = loc[choose];
-
-    if (target == "topLeft"){
-      int xTarg = mapCenter.x/2;
-      int yTarg = mapCenter.y + mapCenter.y/2;
-
-      return new MapLocation(xTarg, yTarg);
-    }
-    if (target == "topRight"){
-      int xTarg = mapCenter.x/2 + mapCenter.x;
-      int yTarg = mapCenter.y + mapCenter.y/2;
-
-      return new MapLocation(xTarg, yTarg);
-    }
-    if (target == "bottomLeft"){
-      int xTarg = mapCenter.x/2;
-      int yTarg = mapCenter.y/2;
-
-      return new MapLocation(xTarg, yTarg);
-    }
-    if (target == "bottomRight"){
-      int xTarg = mapCenter.x + mapCenter.x/2;
-      int yTarg = mapCenter.y/2;
-
-      return new MapLocation(xTarg, yTarg);
-    }
-
-    //if no acceptable locations
-    return rc.getLocation();
-  }
   private void publishOwnLocation(RobotController rc) throws GameActionException {
     int round = rc.getRoundNum();
     MapLocation location = rc.getLocation();
@@ -198,13 +150,16 @@ public class RatKing {
     if (round >= BabyRat.LATE_PROMOTION_ROUND) {
       return !KingSignal.latePromotionRecorded(rc) && !KingSignal.secondKingAlive(rc);
     }
+    boolean thirdKing = KingSignal.secondKingAlive(rc);
+    int minBank = thirdKing ? THIRD_KING_MIN_BANK : EARLY_RALLY_MIN_BANK;
+    int minRatCost = thirdKing ? THIRD_KING_MIN_RAT_COST : EARLY_RALLY_MIN_RAT_COST;
     return round >= EARLY_RALLY_MIN_ROUND
         && round <= EARLY_RALLY_MAX_ROUND
         && threats.isEmpty()
         && KingSignal.earlyPromotionAvailable(rc)
         && foodBudget.canFeedAnotherKing()
-        && rc.getGlobalCheese() >= EARLY_RALLY_MIN_BANK
-        && rc.getCurrentRatCost() >= EARLY_RALLY_MIN_RAT_COST;
+        && rc.getGlobalCheese() >= minBank
+        && rc.getCurrentRatCost() >= minRatCost;
   }
 
   /**
@@ -238,9 +193,7 @@ public class RatKing {
    */
   private MapLocation chooseRally(RobotController rc) throws GameActionException {
     MapLocation here = rc.getLocation();
-    if (rally != null
-        && Math.max(Math.abs(here.x - rally.x), Math.abs(here.y - rally.y)) == 3
-        && rallySquareAvailable(rc, rally)) {
+    if (rally != null && chebyshevDistance(here, rally) == 3 && rallySquareAvailable(rc, rally)) {
       return rally;
     }
     MapLocation mapCenter = new MapLocation(rc.getMapWidth() / 2, rc.getMapHeight() / 2);
@@ -283,46 +236,282 @@ public class RatKing {
     return true;
   }
 
-  /** Spawns at most one Baby Rat when the food budget permits an adjacent empty location. */
-  private void spawnRat(RobotController rc) throws GameActionException {
-    int globalCheese = rc.getGlobalCheese();
-    int ratCost = rc.getCurrentRatCost();
-    boolean canSpawn = foodBudget.canSpawn(globalCheese, ratCost);
-    if (!canSpawn) return;
-    MapLocation[] locations = rc.getAllLocationsWithinRadiusSquared(rc.getLocation(), 8);
-    for (MapLocation location : locations) {
-        if (rc.canBuildRat(location)) {
-            rc.buildRat(location);
-            foodBudget.recordBirth(ratCost);
-            spawned++;
-            break;
+  /**
+   * Picks up any cheese within legal king pickup range (zero cooldown, adds directly to global
+   * cheese), credits FoodBudget for the harvested cheese, and remembers the closest unclaimed
+   * visible mine.
+   */
+  private void collectAdjacentCheese(RobotController rc, MapInfo[] infos, boolean isPrimary)
+      throws GameActionException {
+    if (infos == null) {
+      return;
+    }
+    if (homeMine != null && !isPrimary
+        && KingSignal.higherPriorityKingNear(
+            rc, homeMine, kingSlot, OTHER_KING_MINE_EXCLUSION_SQUARED)) {
+      homeMine = null;
+    }
+    MapLocation here = rc.getLocation();
+    int bestMineDist = homeMine == null ? Integer.MAX_VALUE : here.distanceSquaredTo(homeMine);
+    int mined = 0;
+    for (MapInfo info : infos) {
+      MapLocation loc = info.getMapLocation();
+      int dist = here.distanceSquaredTo(loc);
+      if (info.hasCheeseMine() && dist < bestMineDist
+          && (isPrimary
+              || !KingSignal.higherPriorityKingNear(
+                  rc, loc, kingSlot, OTHER_KING_MINE_EXCLUSION_SQUARED))) {
+        homeMine = loc;
+        bestMineDist = dist;
+      }
+      if (dist <= GameConstants.CHEESE_PICK_UP_RADIUS_SQUARED
+          && info.getCheeseAmount() > 0 && rc.canPickUpCheese(loc)) {
+        int roundBefore = rc.getRoundNum();
+        int bankBefore = rc.getGlobalCheese();
+        rc.pickUpCheese(loc);
+        if (rc.getRoundNum() == roundBefore) {
+          int delta = rc.getGlobalCheese() - bankBefore;
+          if (delta > 0) {
+            mined += delta;
+          }
         }
+      }
+    }
+    if (mined > 0) {
+      foodBudget.recordIncome(mined);
     }
   }
 
-  /** Moves to the safest legal adjacent location while preserving delivery range to allies. */
+  /**
+   * When no threats are visible, relocates next to the remembered cheese mine and nudges toward
+   * nearby uncollected mine cheese so the king vacuums piles directly into global cheese. A
+   * secondary king with no unclaimed mine yet spreads out toward the map center away from other
+   * kings.
+   */
+  private void moveTowardMine(RobotController rc, MapInfo[] infos, boolean isPrimary)
+      throws GameActionException {
+    if (!rc.isMovementReady()) {
+      return;
+    }
+    MapLocation here = rc.getLocation();
+    if (homeMine == null) {
+      if (!isPrimary) {
+        MapLocation other = KingSignal.nearestOtherKing(rc, kingSlot);
+        MapLocation center = new MapLocation(rc.getMapWidth() / 2, rc.getMapHeight() / 2);
+        if (other != null
+            && here.distanceSquaredTo(other) <= SECOND_KING_SPREAD_RADIUS_SQUARED
+            && here.distanceSquaredTo(center) > CENTER_STOP_RADIUS_SQUARED) {
+          stepToward(rc, here, center);
+        }
+      }
+      return;
+    }
+    MapLocation target = null;
+    if (infos != null) {
+      int bestDist = Integer.MAX_VALUE;
+      for (MapInfo info : infos) {
+        if (info.getCheeseAmount() <= 0) {
+          continue;
+        }
+        MapLocation loc = info.getMapLocation();
+        int dist = here.distanceSquaredTo(loc);
+        // Tiles within pickup range were already collected by collectAdjacentCheese above.
+        if (dist <= GameConstants.CHEESE_PICK_UP_RADIUS_SQUARED) {
+          continue;
+        }
+        if (chebyshevDistance(loc, homeMine) <= MINE_HARVEST_CHEBYSHEV && dist < bestDist) {
+          bestDist = dist;
+          target = loc;
+        }
+      }
+    }
+    if (target == null) {
+      if (chebyshevDistance(here, homeMine) <= MINE_CAMP_CHEBYSHEV) {
+        return;
+      }
+      target = homeMine;
+    }
+    stepToward(rc, here, target);
+  }
+
+  private void stepToward(RobotController rc, MapLocation here, MapLocation target)
+      throws GameActionException {
+    Direction direct = here.directionTo(target);
+    if (direct == Direction.CENTER) {
+      return;
+    }
+    Direction[] choices = {direct, direct.rotateLeft(), direct.rotateRight()};
+    for (Direction dir : choices) {
+      if (rc.canMove(dir)) {
+        rc.move(dir);
+        return;
+      }
+    }
+    // Clear leading-edge dirt only if no permanent wall or map boundary blocks the destination 3x3.
+    if (rc.isActionReady()
+        && FoodBudget.canSpend(rc.getGlobalCheese(), GameConstants.DIG_DIRT_CHEESE_COST)) {
+      MapLocation nextCenter = here.add(direct);
+      MapLocation dirtToDig = null;
+      for (int dx = -1; dx <= 1; dx++) {
+        for (int dy = -1; dy <= 1; dy++) {
+          MapLocation tile = nextCenter.translate(dx, dy);
+          // Skip tiles already inside our current 3x3 footprint.
+          if (Math.abs(tile.x - here.x) <= 1 && Math.abs(tile.y - here.y) <= 1) {
+            continue;
+          }
+          if (!rc.onTheMap(tile) || !rc.canSenseLocation(tile)) {
+            return;
+          }
+          MapInfo info = rc.senseMapInfo(tile);
+          if (info.isWall()) {
+            return;
+          }
+          if (dirtToDig == null && info.isDirt() && rc.canRemoveDirt(tile)) {
+            dirtToDig = tile;
+          }
+        }
+      }
+      if (dirtToDig != null && rc.canRemoveDirt(dirtToDig)) {
+        rc.removeDirt(dirtToDig);
+        if (rc.canMove(direct)) {
+          rc.move(direct);
+        }
+      }
+    }
+  }
+
+  private static int chebyshevDistance(MapLocation a, MapLocation b) {
+    return Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y));
+  }
+
+  /**
+   * Spawns at most one Baby Rat when the food budget permits, turning the king toward threats or
+   * map center first so the newborn rat inherits that facing (Engine 1.2.6 buildRat rule). Clears
+   * one spawn-ring dirt tile if all spawn tiles are blocked.
+   */
+  private void spawnRat(RobotController rc, List<RobotInfo> threats) throws GameActionException {
+    if (!rc.isActionReady()) {
+      return;
+    }
+    int globalCheese = rc.getGlobalCheese();
+    int ratCost = rc.getCurrentRatCost();
+    MapLocation nearestEnemy = nearestEnemyRat(rc, threats);
+    boolean underAttack = !rc.isCooperation() && nearestEnemy != null;
+    if (!foodBudget.canSpawn(globalCheese, ratCost, underAttack)) {
+      return;
+    }
+    MapLocation here = rc.getLocation();
+    MapLocation aim = nearestEnemy != null
+        ? nearestEnemy
+        : new MapLocation(rc.getMapWidth() / 2, rc.getMapHeight() / 2);
+    MapLocation[] locations = rc.getAllLocationsWithinRadiusSquared(here, 8);
+    MapLocation best = null;
+    int bestDist = Integer.MAX_VALUE;
+    MapLocation bestDirt = null;
+    int bestDirtDist = Integer.MAX_VALUE;
+    for (MapLocation location : locations) {
+      if (rc.canBuildRat(location)) {
+        int dist = location.distanceSquaredTo(aim);
+        if (dist < bestDist) {
+          bestDist = dist;
+          best = location;
+        }
+      } else if (best == null
+          && rc.canSenseLocation(location)
+          && rc.senseMapInfo(location).isDirt()
+          && rc.canRemoveDirt(location)) {
+        int dist = location.distanceSquaredTo(aim);
+        if (dist < bestDirtDist) {
+          bestDirtDist = dist;
+          bestDirt = location;
+        }
+      }
+    }
+    if (best != null) {
+      Direction spawnDir = best.directionTo(aim);
+      if (spawnDir == Direction.CENTER) {
+        spawnDir = here.directionTo(best);
+      }
+      if (spawnDir != Direction.CENTER
+          && spawnDir != rc.getDirection()
+          && rc.canTurn(spawnDir)) {
+        rc.turn(spawnDir);
+      }
+      if (rc.canBuildRat(best)) {
+        rc.buildRat(best);
+        foodBudget.recordBirth(ratCost);
+        spawned++;
+      }
+    } else if (bestDirt != null
+        && FoodBudget.canSpend(globalCheese, GameConstants.DIG_DIRT_CHEESE_COST)
+        && rc.canRemoveDirt(bestDirt)) {
+      // On dirt-cocoon maps (e.g. closeup), clear one spawn-ring dirt tile so workers can spawn.
+      // Preserves the spending reserve over digging if ever boxed in during low-bank rebuilds.
+      rc.removeDirt(bestDirt);
+    }
+  }
+
+  private static MapLocation nearestEnemyRat(RobotController rc, List<RobotInfo> threats) {
+    if (threats.isEmpty()) {
+      return null;
+    }
+    Team enemy = rc.getTeam().opponent();
+    MapLocation here = rc.getLocation();
+    MapLocation closest = null;
+    int bestDist = Integer.MAX_VALUE;
+    for (RobotInfo threat : threats) {
+      if (threat.getTeam() == enemy && threat.getType() == UnitType.BABY_RAT) {
+        int dist = here.distanceSquaredTo(threat.getLocation());
+        if (dist < bestDist) {
+          bestDist = dist;
+          closest = threat.getLocation();
+        }
+      }
+    }
+    return closest;
+  }
+
+  /**
+   * Moves to the safest legal adjacent location, preferring tiles that keep delivery range to
+   * nearby allies but falling back to the safest legal tile rather than standing still in danger.
+   */
   private void avoidEnemyThreats(RobotController rc, List<RobotInfo> threats)
       throws GameActionException {
-    if (threats.isEmpty()) return;
+    if (threats.isEmpty() || !rc.isMovementReady()) {
+      return;
+    }
 
     List<RobotInfo> allies = senseTeamAllies(rc);
-    MapLocation safestLocation = null;
-    long safestLocationScore = Long.MIN_VALUE;
+    MapLocation safestWithAlly = null;
+    long safestWithAllyScore = Long.MIN_VALUE;
+    MapLocation safestAny = null;
+    long safestAnyScore = Long.MIN_VALUE;
     MapLocation here = rc.getLocation();
 
     MapLocation[] movableLocations = rc.getAllLocationsWithinRadiusSquared(here, 2);
     for (MapLocation location : movableLocations) {
-        Direction direction = here.directionTo(location);
-        if (direction == Direction.CENTER || !rc.canMove(direction)) continue;
-        if (!allies.isEmpty() && !teamAlliesWithinDeliveryRange(location, allies)) continue;
-        long locationCandidateScore = scoreLocationCandidateBySafety(location, threats);
-        if (locationCandidateScore > safestLocationScore) {
-            safestLocationScore = locationCandidateScore;
-            safestLocation = location;
+      Direction direction = here.directionTo(location);
+      if (direction == Direction.CENTER || !rc.canMove(direction)) {
+        continue;
+      }
+      long score = scoreLocationCandidateBySafety(location, threats);
+      if (score > safestAnyScore) {
+        safestAnyScore = score;
+        safestAny = location;
+      }
+      if (allies.isEmpty() || teamAlliesWithinDeliveryRange(location, allies)) {
+        if (score > safestWithAllyScore) {
+          safestWithAllyScore = score;
+          safestWithAlly = location;
         }
+      }
     }
-    if (safestLocation != null) {
-        rc.move(here.directionTo(safestLocation));
+    MapLocation chosen = safestWithAlly != null ? safestWithAlly : safestAny;
+    if (chosen != null) {
+      Direction dir = here.directionTo(chosen);
+      if (rc.canMove(dir)) {
+        rc.move(dir);
+      }
     }
   }
 
@@ -333,7 +522,7 @@ public class RatKing {
     List<RobotInfo> threats = new ArrayList<>();
     for (RobotInfo robot : sensed) {
       if (robot.getType() == UnitType.CAT
-              || (robot.getTeam() == enemy && robot.getType() == UnitType.BABY_RAT)) {
+          || (robot.getTeam() == enemy && robot.getType() == UnitType.BABY_RAT)) {
         threats.add(robot);
       }
     }
@@ -344,18 +533,22 @@ public class RatKing {
   private List<RobotInfo> senseTeamAllies(RobotController rc) throws GameActionException {
     List<RobotInfo> allies = new ArrayList<>();
     for (RobotInfo robot : rc.senseNearbyRobots(-1, rc.getTeam())) {
-        if (robot.getType() == UnitType.BABY_RAT) allies.add(robot);
+      if (robot.getType() == UnitType.BABY_RAT) {
+        allies.add(robot);
+      }
     }
     return allies;
   }
 
   /** Checks whether a candidate location remains within cheese-delivery range of an ally. */
   private boolean teamAlliesWithinDeliveryRange(MapLocation location, List<RobotInfo> allies) {
-      for (RobotInfo ally : allies) {
-          if (location.distanceSquaredTo(ally.getLocation())
-                  <= GameConstants.CHEESE_TRANSFER_RADIUS_SQUARED) return true;
+    for (RobotInfo ally : allies) {
+      if (location.distanceSquaredTo(ally.getLocation())
+          <= GameConstants.CHEESE_TRANSFER_RADIUS_SQUARED) {
+        return true;
       }
-      return false;
+    }
+    return false;
   }
 
   /** Scores a candidate by rewarding distance from threats and penalizing threat vision. */

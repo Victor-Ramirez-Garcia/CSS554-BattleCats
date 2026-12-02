@@ -244,6 +244,22 @@ public class KingSignalTest {
     assertFalse(KingSignal.otherKingNear(king1.rc, new MapLocation(20, 20), 1, 36));
     assertEquals(king0.location, KingSignal.nearestOtherKing(king1.rc, 1));
 
+    // higherPriorityKingNear breaks ties asymmetrically by slot index (0 < 1 < 2).
+    World king2 = new World(UnitType.RAT_KING, shared);
+    king2.location = new MapLocation(21, 20);
+    king2.round = 100;
+    KingSignal.publishAtSlot(king2.rc, 2);
+    MapLocation sharedMine = new MapLocation(20, 21);
+    assertFalse("Slot 0 never yields to higher slots",
+        KingSignal.higherPriorityKingNear(king0.rc, sharedMine, 0, 24));
+    assertFalse("Slot 1 does not yield to slot 2",
+        KingSignal.higherPriorityKingNear(king1.rc, sharedMine, 1, 24));
+    assertTrue("Slot 2 yields to slot 1 near the same mine",
+        KingSignal.higherPriorityKingNear(king2.rc, sharedMine, 2, 24));
+    assertTrue("Unassigned turn-1 king (-1) yields to established kings",
+        KingSignal.higherPriorityKingNear(king2.rc, sharedMine, -1, 24));
+    KingSignal.clearSlot(king2.rc, 2);
+
     // Clearing slot 1 causes readers to fall back to king0 immediately.
     KingSignal.clearSlot(king1.rc, 1);
     assertEquals(king0.location, KingSignal.read(nearKing1.rc));
