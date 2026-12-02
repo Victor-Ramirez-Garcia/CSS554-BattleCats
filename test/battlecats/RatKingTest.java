@@ -91,6 +91,219 @@ public class RatKingTest {
         assertEquals(0, world.births);
         assertEquals(310, world.bank);
     }
+
+    @Test
+    public void spawnRatDigsDirtInSpawnRingWhenAllSpawnTilesBlocked() throws Exception {
+      World world = world();
+      world.bank = 400;
+      world.ratCost = 10;
+      world.buildable = false;
+      MapLocation blockedTile = KING.translate(2, 0);
+      world.spawnCandidates = new MapLocation[] {blockedTile};
+      world.dirt.add(blockedTile);
+
+      new RatKing().takeTurn(world.rc);
+
+      assertEquals(0, world.births);
+      assertEquals("King clears spawn-ring dirt when no legal spawn tile exists",
+          List.of(blockedTile), world.dug);
+      assertEquals("Digging costs DIG_DIRT_CHEESE_COST", 395, world.bank);
+    }
+
+    @Test
+    public void spawnRatPrefersLegalSpawnTileAndRespectsReserveBeforeDigging() throws Exception {
+      World withOpen = world();
+      withOpen.bank = 400;
+      withOpen.ratCost = 10;
+      MapLocation dirtTile = KING.translate(2, 2);
+      MapLocation openTile = KING.translate(-2, -2);
+      withOpen.spawnCandidates = new MapLocation[] {dirtTile, openTile};
+      withOpen.dirt.add(dirtTile);
+
+      new RatKing().takeTurn(withOpen.rc);
+
+      assertEquals(1, withOpen.births);
+      assertEquals(openTile, withOpen.lastBirth);
+      assertTrue("Must not dig when a legal spawn tile exists", withOpen.dug.isEmpty());
+
+      World lowBank = world();
+      lowBank.bank = 200;
+      lowBank.ratCost = 10;
+      lowBank.buildable = false;
+      MapLocation blocked = KING.translate(2, 0);
+      lowBank.spawnCandidates = new MapLocation[] {blocked};
+      lowBank.dirt.add(blocked);
+
+      new RatKing().takeTurn(lowBank.rc);
+
+      assertEquals(0, lowBank.births);
+      assertTrue("Spending reserve blocks spawn-ring dig below 305", lowBank.dug.isEmpty());
+    }
+
+    @Test
+    public void kingPicksUpAdjacentCheeseAndRelocatesTowardVisibleMineWhenSafe() throws Exception {
+      World world = world();
+      MapLocation mine = new MapLocation(14, 10);
+      MapLocation onKing = KING;
+      MapLocation westPile = new MapLocation(9, 10);
+      MapLocation postMovePile = new MapLocation(12, 10);
+      world.mines.add(mine);
+      world.cheese.put(onKing, 10);
+      world.cheese.put(westPile, 15);
+      world.cheese.put(postMovePile, 20);
+
+      new RatKing().takeTurn(world.rc);
+
+      assertEquals("King moves east toward mine instead of stalling on already-collected tiles",
+          new MapLocation(11, 10), world.location);
+      assertTrue(world.pickups.contains(onKing));
+      assertTrue(world.pickups.contains(westPile));
+      assertTrue("Post-move sweep collects pile brought into pickup range",
+          world.pickups.contains(postMovePile));
+      assertEquals(45, world.bank);
+    }
+
+    @Test
+    public void kingRespectsMineCampAndHarvestChebyshevBoundaries() throws Exception {
+      World stay = world();
+      stay.mines.add(new MapLocation(11, 10));
+      stay.cheese.put(new MapLocation(15, 10), 20);
+      new RatKing().takeTurn(stay.rc);
+      assertEquals("Ignore edge pile at Chebyshev 4 when already camped at Chebyshev 1",
+          KING, stay.location);
+
+      World chase = world();
+      chase.mines.add(new MapLocation(11, 10));
+      chase.cheese.put(new MapLocation(14, 10), 20);
+      new RatKing().takeTurn(chase.rc);
+      assertEquals("Step toward uncollected pile within Chebyshev 3 of mine",
+          new MapLocation(11, 10), chase.location);
+    }
+
+    @Test
+    public void kingDigsDirtOnlyWhenDestinationThreeByThreeHasNoWall() throws Exception {
+      // Destination center (11, 10) leading edge is x=12, y=9..11; blocking all 3 east-ish
+      // moves with dirt at (12, 10) lets digging clear the path and step east in the same turn.
+      World dirtOnly = world();
+      dirtOnly.bank = 400;
+      dirtOnly.mines.add(new MapLocation(14, 10));
+      dirtOnly.dirt.add(new MapLocation(12, 10));
+      dirtOnly.dirt.add(new MapLocation(12, 12));
+      dirtOnly.dirt.add(new MapLocation(12, 8));
+      new RatKing().takeTurn(dirtOnly.rc);
+      assertEquals("Digs leading-edge dirt when no wall blocks destination 3x3",
+          List.of(new MapLocation(12, 10)), dirtOnly.dug);
+      assertEquals("Steps into the newly cleared tile in the same turn",
+          new MapLocation(11, 10), dirtOnly.location);
+      assertEquals("Action cooldown from digging prevents also spawning on the same turn",
+          0, dirtOnly.births);
+
+      World withWall = world();
+      withWall.bank = 400;
+      withWall.mines.add(new MapLocation(14, 10));
+      withWall.dirt.add(new MapLocation(12, 10));
+      withWall.dirt.add(new MapLocation(12, 12));
+      withWall.dirt.add(new MapLocation(12, 8));
+      withWall.walls.add(new MapLocation(12, 11));
+      new RatKing().takeTurn(withWall.rc);
+      assertTrue("Must not waste cheese/cooldown digging dirt when a wall also blocks the 3x3",
+          withWall.dug.isEmpty());
+    }
+
+    @Test
+    public void kingSpawnsEmergencyDefenderFacingAttackerOnlyAfterBetrayal() throws Exception {
+      // Pin the king in place (walls on east side) so spawn candidates stay at real distSq <= 8.
+      World attack = world(enemy(UnitType.BABY_RAT, new MapLocation(7, 10)));
+      attack.cooperation = false;
+      attack.bank = 200;
+      attack.ratCost = 40;
+      attack.facing = Direction.EAST;
+      attack.blockedMoves = true;
+      attack.spawnCandidates = new MapLocation[] {
+          KING.translate(2, 0), KING.translate(-2, 0)
+      };
+      new RatKing().takeTurn(attack.rc);
+      assertEquals(1, attack.births);
+      assertEquals("Spawn closest to attacker on the west",
+          KING.translate(-2, 0), attack.lastBirth);
+      assertEquals("King turns toward attacker before buildRat so defender inherits facing",
+          Direction.WEST, attack.facing);
+
+      World coop = world(enemy(UnitType.BABY_RAT, new MapLocation(8, 10)));
+      coop.cooperation = true;
+      coop.bank = 200;
+      coop.ratCost = 40;
+      new RatKing().takeTurn(coop.rc);
+      assertEquals("Cooperation must not trigger emergency defense spawning", 0, coop.births);
+
+      World catOnly = world(robot(UnitType.CAT, CAT_WEST, Team.NEUTRAL));
+      catOnly.cooperation = false;
+      catOnly.bank = 200;
+      catOnly.ratCost = 40;
+      new RatKing().takeTurn(catOnly.rc);
+      assertEquals("Neutral cat alone must not trigger emergency rat-defense spawning",
+          0, catOnly.births);
+    }
+
+    @Test
+    public void kingStillEvadesCatWhenNoEscapePreservesAllyDeliveryRange() throws Exception {
+      World world = world(
+          robot(UnitType.CAT, CAT_WEST, Team.NEUTRAL),
+          friend(UnitType.BABY_RAT, new MapLocation(10, 14)));
+      new RatKing().takeTurn(world.rc);
+
+      assertEquals("King must not freeze and die to preserve ally delivery range", 1, world.moves);
+      assertTrue(world.location.distanceSquaredTo(CAT_WEST) > KING.distanceSquaredTo(CAT_WEST));
+    }
+
+    @Test
+    public void secondaryKingPublishesCoordinatesAvoidsOtherKingsMineAndSpreads() throws Exception {
+      World second = world();
+      second.round = 200;
+      second.bank = 2000;
+      second.shared[0] = 8;
+      second.shared[1] = 10;
+      second.shared[2] = 200 / 2 + 1;
+      second.mines.add(new MapLocation(11, 10));
+
+      new RatKing().takeTurn(second.rc);
+
+      assertEquals(second.location.x, second.shared[8]);
+      assertEquals(second.location.y, second.shared[9]);
+      assertEquals(200 / 2 + 1, second.shared[10]);
+      assertEquals(200 / 2 + 1, second.shared[7]);
+      assertTrue("Secondary king spreads toward map center instead of camping King 0's mine",
+          second.location.distanceSquaredTo(new MapLocation(15, 15))
+              < KING.distanceSquaredTo(new MapLocation(15, 15)));
+    }
+
+    @Test
+    public void secondaryKingsBreakMineTiesAsymmetricallyWithoutMutualAbandonment()
+        throws Exception {
+      // King 0 is far away at (2, 2); King 1 (slot 1) at (10, 10) and King 2 (slot 2) at (10, 14)
+      // both see mine at (12, 12) within r^2 <= 24. King 1 keeps the mine; King 2 yields & spreads.
+      World king1World = world();
+      king1World.round = 200;
+      king1World.bank = 0;
+      king1World.shared[0] = 2;
+      king1World.shared[1] = 2;
+      king1World.shared[2] = 200 / 2 + 1;
+      king1World.mines.add(new MapLocation(12, 12));
+      RatKing king1 = new RatKing();
+      king1.takeTurn(king1World.rc); // claims slot 1 at (11, 11)
+
+      // Publish King 2 in slot 2 right next to the mine; King 1 must NOT abandon it on next turn.
+      king1World.round = 201;
+      king1World.shared[2] = 201 / 2 + 1;
+      king1World.shared[11] = 10;
+      king1World.shared[12] = 14;
+      king1World.shared[13] = 201 / 2 + 1;
+      king1World.actionUsedRound = -1;
+      MapLocation before = king1World.location;
+      king1.takeTurn(king1World.rc);
+      assertEquals("Slot 1 stays camped at Chebyshev 1 of its mine despite slot 2 nearby",
+          before, king1World.location);
+    }
     @Test
     public void publishesItsFinalLocationAfterEvadingACat() throws Exception {
     World world = world(robot(UnitType.CAT, CAT_WEST, Team.NEUTRAL));
@@ -378,23 +591,34 @@ public class RatKingTest {
     public void primaryKingPublishesEarlyRallyWhenFundedRichAndSafe() throws Exception {
     World world = world();
     RatKing king = new RatKing();
-    world.bank = 1600;
+    world.bank = 1399;
     world.ratCost = 40;
     world.buildable = false; // prevent births from draining bank during the 100-turn warmup
     for (int t = 1; t <= 120; t++) {
       world.round = t;
-      world.bank += 5; // +5/turn -> 100-turn surplus = 500 >= 300 (canFeedAnotherKing = true)
+      world.bank += 5; // +5/turn -> 100-turn surplus = 500 >= 300, bank = 1999 at t=120
       king.takeTurn(world.rc);
     }
     assertTrue("Early rally published by round 120 when funded, rich, and ratCost >= 40",
         world.shared[5] > 0 && world.shared[6] > 0);
-    // A second king does not stop gathering for Sprint 4's third living king.
+    // Forming Sprint 4's third simultaneous living king requires ratCost >= 50 and bank >= 2000.
     world.round = 121;
     world.shared[7] = 121 / 2 + 1;
     world.shared[3] = 1;
     world.shared[20] = 1;
+    world.ratCost = 50;
     king.takeTurn(world.rc);
-    assertTrue("Second early formation remains enabled", world.shared[5] > 0);
+    assertEquals("Third king waits for bank >= 2000", 0, world.shared[5]);
+
+    world.bank = 2000;
+    world.ratCost = 40;
+    king.takeTurn(world.rc);
+    assertEquals("Third king waits for 16+ babies (ratCost >= 50)", 0, world.shared[5]);
+
+    world.ratCost = 50;
+    king.takeTurn(world.rc);
+    assertTrue("Third simultaneous king rallies once bank >= 2000 and ratCost >= 50",
+        world.shared[5] > 0 && world.shared[6] > 0);
     MapLocation occupied = new MapLocation(world.shared[5] - 1, world.shared[6] - 1);
     world.shared[8] = occupied.x;
     world.shared[9] = occupied.y;
@@ -410,6 +634,29 @@ public class RatKingTest {
     king.takeTurn(world.rc);
     assertEquals(0, world.shared[5]);
     assertEquals(0, world.shared[6]);
+  }
+
+  @Test
+  public void primaryKingHoldsPositionDuringActiveRally() throws Exception {
+    World world = world();
+    RatKing king = new RatKing();
+    world.bank = 1600;
+    world.ratCost = 40;
+    world.buildable = false;
+    for (int t = 1; t <= 119; t++) {
+      world.round = t;
+      world.bank += 5;
+      king.takeTurn(world.rc);
+    }
+    assertEquals("Before round 120, early rally must not publish", 0, world.shared[5]);
+
+    world.round = 120;
+    world.mines.add(new MapLocation(13, 10));
+    world.cheese.put(new MapLocation(13, 10), 20);
+    MapLocation before = world.location;
+    king.takeTurn(world.rc);
+    assertTrue("Early rally published at round 120", world.shared[5] > 0 && world.shared[6] > 0);
+    assertEquals("King 0 holds position while actively rallying", before, world.location);
   }
 
   @Test
@@ -468,14 +715,24 @@ public class RatKingTest {
         final RobotController rc;
         final List<RobotInfo> robots = new ArrayList<>();
         MapLocation location = KING;
+        Direction facing = Direction.NORTH;
         int moves;
         int bank;
         int ratCost = 10;
         int births;
+        MapLocation lastBirth;
+        MapLocation[] spawnCandidates;
         int round = 100;
+        int actionUsedRound = -1;
         boolean buildable = true;
+        boolean blockedMoves;
         boolean cooperation = true;
         final List<MapLocation> bites = new ArrayList<>();
+        final List<MapLocation> pickups = new ArrayList<>();
+        final List<MapLocation> dug = new ArrayList<>();
+        final java.util.Map<MapLocation, Integer> cheese = new java.util.HashMap<>();
+        final java.util.Set<MapLocation> mines = new java.util.HashSet<>();
+        final java.util.Set<MapLocation> dirt = new java.util.HashSet<>();
         final java.util.Set<MapLocation> walls = new java.util.HashSet<>();
         final int[] shared = new int[GameConstants.SHARED_ARRAY_SIZE];
         World() {
@@ -490,6 +747,10 @@ public class RatKingTest {
         public Object invoke(Object proxy, Method method, Object[] args) {
             switch (method.getName()) {
                 case "getLocation": return location;
+                case "getDirection": return facing;
+                case "canTurn":
+                    return args == null || args.length == 0 || args[0] != Direction.CENTER;
+                case "turn": facing = (Direction) args[0]; return null;
                 case "getTeam": return Team.A;
                 case "getType": return UnitType.RAT_KING;
                 case "getRoundNum": return round;
@@ -498,11 +759,21 @@ public class RatKingTest {
                     return bank;
                 case "getCurrentRatCost": return ratCost;
                 case "getAllLocationsWithinRadiusSquared":
+                    if (spawnCandidates != null && (Integer) args[1] == 8) {
+                        return spawnCandidates;
+                    }
                     return new MapLocation[] {location.add(Direction.EAST)};
-                case "canBuildRat":
-                    return buildable && births == 0 && bank >= ratCost;
+                case "canBuildRat": {
+                    MapLocation at = (MapLocation) args[0];
+                    return buildable && actionUsedRound != round && births == 0 && bank >= ratCost
+                        && location.distanceSquaredTo(at) <= 8
+                        && !dirt.contains(at)
+                        && !walls.contains(at);
+                }
                 case "buildRat":
                     births++;
+                    actionUsedRound = round;
+                    lastBirth = (MapLocation) args[0];
                     bank -= ratCost;
                     return null;
                 case "senseNearbyRobots": {
@@ -512,19 +783,84 @@ public class RatKingTest {
                             .filter(r -> location.distanceSquaredTo(r.getLocation()) <= 100)
                             .toArray(RobotInfo[]::new);
                 }
-                case "canMove": return true;
+                case "senseNearbyMapInfos": {
+                    int maxDistSq = args != null && args.length == 1 ? (Integer) args[0] : 25;
+                    List<MapInfo> infos = new ArrayList<>();
+                    for (MapLocation m : mines) {
+                        if (location.distanceSquaredTo(m) <= maxDistSq) {
+                            infos.add(new MapInfo(m, true, null, false, false,
+                                    cheese.getOrDefault(m, 0), TrapType.NONE, true));
+                        }
+                    }
+                    for (java.util.Map.Entry<MapLocation, Integer> e : cheese.entrySet()) {
+                        if (!mines.contains(e.getKey())
+                                && location.distanceSquaredTo(e.getKey()) <= maxDistSq) {
+                            infos.add(new MapInfo(e.getKey(), true, null, false, false,
+                                    e.getValue(), TrapType.NONE, false));
+                        }
+                    }
+                    return infos.toArray(new MapInfo[0]);
+                }
+                case "canPickUpCheese": {
+                    MapLocation at = (MapLocation) args[0];
+                    return cheese.getOrDefault(at, 0) > 0
+                            && location.distanceSquaredTo(at) <= 2;
+                }
+                case "pickUpCheese": {
+                    MapLocation at = (MapLocation) args[0];
+                    bank += cheese.remove(at);
+                    pickups.add(at);
+                    return null;
+                }
+                case "canRemoveDirt": {
+                    MapLocation at = (MapLocation) args[0];
+                    return actionUsedRound != round
+                        && dirt.contains(at)
+                        && location.distanceSquaredTo(at) <= 8
+                        && bank >= GameConstants.DIG_DIRT_CHEESE_COST;
+                }
+                case "removeDirt": {
+                    MapLocation at = (MapLocation) args[0];
+                    actionUsedRound = round;
+                    dirt.remove(at);
+                    dug.add(at);
+                    bank -= GameConstants.DIG_DIRT_CHEESE_COST;
+                    return null;
+                }
+                case "isMovementReady": return true;
+                case "canMove": {
+                    if (blockedMoves) {
+                        return false;
+                    }
+                    Direction dir = (Direction) args[0];
+                    MapLocation next = location.add(dir);
+                    for (int dx = -1; dx <= 1; dx++) {
+                        for (int dy = -1; dy <= 1; dy++) {
+                            MapLocation tile = next.translate(dx, dy);
+                            if (tile.x < 0 || tile.y < 0 || tile.x >= 30 || tile.y >= 30
+                                    || walls.contains(tile) || dirt.contains(tile)) {
+                                return false;
+                            }
+                        }
+                    }
+                    return true;
+                }
                 case "move": location = location.add((Direction) args[0]); moves++; return null;
                 case "readSharedArray": return shared[(Integer) args[0]];
                 case "writeSharedArray": shared[(Integer) args[0]] = (Integer) args[1]; return null;
                 case "setIndicatorString": return null;
                 case "isCooperation": return cooperation;
-                case "isActionReady": return true;
+                case "isActionReady": return actionUsedRound != round;
                 case "canAttack": {
                     MapLocation at = (MapLocation) args[0];
-                    return location.distanceSquaredTo(at)
+                    return actionUsedRound != round
+                            && location.distanceSquaredTo(at)
                             <= GameConstants.RAT_KING_ATTACK_DISTANCE_SQUARED;
                 }
-                case "attack": bites.add((MapLocation) args[0]); return null;
+                case "attack":
+                    actionUsedRound = round;
+                    bites.add((MapLocation) args[0]);
+                    return null;
                 case "getMapWidth":
                 case "getMapHeight":
                     return 30;
@@ -535,8 +871,10 @@ public class RatKingTest {
                 case "canSenseLocation": return true;
                 case "senseMapInfo": {
                     MapLocation at = (MapLocation) args[0];
-                    boolean open = !walls.contains(at);
-                    return new MapInfo(at, open, null, !open, false, 0, TrapType.NONE, false);
+                    boolean wall = walls.contains(at);
+                    boolean isDirt = dirt.contains(at);
+                    return new MapInfo(at, !wall && !isDirt, null, wall, isDirt, 0,
+                            TrapType.NONE, false);
                 }
                 default:
                     return method.getReturnType() == boolean.class

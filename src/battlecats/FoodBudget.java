@@ -30,6 +30,15 @@ public final class FoodBudget {
   // 3mice held at 12 workers on DefaultMedium-A, and still lets the 2500 opening reach 16.
   private static final int CAPPED_CREW_BABIES = 12;
   private static final int CAPPED_CREW_BANK_FLOOR = 800;
+  // Untuned experiment: when enemy rats are actively attacking the king after cooperation, spend
+  // down to REBUILD_FOOD_FLOOR (100 = 50 rounds for one king) up to 24 babies (price band 60)
+  // rather than dying with unspent cheese in the bank. Tradeoff: shorter survival runway if the
+  // attack is feinted, in exchange for surviving mid-game king rushes.
+  private static final int EMERGENCY_DEFENSE_BABIES = 24;
+  private static final int EMERGENCY_DEFENSE_MAX_COST =
+      GameConstants.BUILD_ROBOT_BASE_COST
+          + GameConstants.BUILD_ROBOT_COST_INCREASE
+              * (EMERGENCY_DEFENSE_BABIES / GameConstants.NUM_ROBOTS_FOR_COST_INCREASE - 1);
   // Engine rule: this is the price while 12 to 15 babies are alive.
   private static final int CAPPED_CREW_COST =
       GameConstants.BUILD_ROBOT_BASE_COST
@@ -65,12 +74,15 @@ public final class FoodBudget {
       INCOME_WINDOW_TURNS * GameConstants.RAT_KING_CHEESE_CONSUMPTION + 100;
 
   private boolean hasBankSnapshot;
-  private final int[] windowChanges = new int[INCOME_WINDOW_TURNS];
+  private final long[] windowChanges = new long[INCOME_WINDOW_TURNS];
   private int nextWindowSlot;
   private boolean windowFull;
   private long windowNetIncome;
   private int bankAtPreviousBoundary;
   private long growthCredit;
+  // Positive income harvested by this king during the current turn, folded into the next window
+  // slot at the following observeStart boundary.
+  private long turnMinedIncome;
 
 
   //PUBLIC METHODS
@@ -95,11 +107,32 @@ public final class FoodBudget {
     if (hasBankSnapshot) {
       long change = (long) globalCheese - bankAtPreviousBoundary;
       growthCredit = Math.max(0, Math.min(MAX_GROWTH_CREDIT, growthCredit + change));
-      recordWindowChange(change);
+      recordWindowChange(change + turnMinedIncome);
     }
+    turnMinedIncome = 0;
     // Advance the baseline now too, so an interrupted turn cannot count the same income twice.
     bankAtPreviousBoundary = globalCheese;
     hasBankSnapshot = true;
+  }
+
+  /**
+   * Records positive cheese harvested directly by this king during its turn (e.g. pickUpCheese).
+   * Credits growth immediately, advances the turn baseline so an interrupted turn cannot
+   * double-count it, and folds it into the rolling income window on the next turn boundary.
+   */
+  public void recordIncome(int amount) {
+    if (amount < 0) {
+      throw new IllegalArgumentException("Income amount cannot be negative");
+    }
+    if (amount == 0) {
+      return;
+    }
+    growthCredit = Math.min(MAX_GROWTH_CREDIT, growthCredit + amount);
+    if (hasBankSnapshot) {
+      turnMinedIncome = Math.min(MAX_GROWTH_CREDIT, turnMinedIncome + amount);
+      bankAtPreviousBoundary = (int) Math.min(Integer.MAX_VALUE,
+          (long) bankAtPreviousBoundary + amount);
+    }
   }
 
   /**
@@ -117,15 +150,29 @@ public final class FoodBudget {
    * spending reserve and growth credit apply, which also permits replacing dead opening workers.
    */
   public boolean canSpawn(int globalCheese, int ratCost) {
-    if (ratCost > 0 && ratCost <= REBUILD_MAX_COST
-        && globalCheese - ratCost >= REBUILD_FOOD_FLOOR) {
-      return true;
-    }
-    if (ratCost == CAPPED_CREW_COST && globalCheese - ratCost < CAPPED_CREW_BANK_FLOOR) {
+    return canSpawn(globalCheese, ratCost, false);
+  }
+
+  /**
+   * Same as {@link #canSpawn(int, int)}, except when {@code underAttack} is true (enemy rats in
+   * sight of the king after cooperation) the king may spend down to REBUILD_FOOD_FLOOR up to
+   * EMERGENCY_DEFENSE_MAX_COST to spawn defenders instead of dying with banked cheese.
+   */
+  public boolean canSpawn(int globalCheese, int ratCost, boolean underAttack) {
+    if (ratCost <= 0) {
       return false;
     }
-    return ratCost > 0
-        && canSpend(globalCheese, ratCost)
+    if (underAttack && ratCost <= EMERGENCY_DEFENSE_MAX_COST
+        && (long) globalCheese - ratCost >= REBUILD_FOOD_FLOOR) {
+      return true;
+    }
+    if (ratCost <= REBUILD_MAX_COST && (long) globalCheese - ratCost >= REBUILD_FOOD_FLOOR) {
+      return true;
+    }
+    if (ratCost == CAPPED_CREW_COST && (long) globalCheese - ratCost < CAPPED_CREW_BANK_FLOOR) {
+      return false;
+    }
+    return canSpend(globalCheese, ratCost)
         && (ratCost < GROWTH_COST_THRESHOLD || growthCredit >= investment(ratCost));
   }
 
@@ -149,10 +196,9 @@ public final class FoodBudget {
 
   //PRIVATE METHODS
   private void recordWindowChange(long change) {
-    // Bank values are non-negative ints, so a change between two of them fits in an int.
-    int bounded = (int) change;
-    windowNetIncome += bounded - windowChanges[nextWindowSlot];
-    windowChanges[nextWindowSlot] = bounded;
+    // Store per-turn net changes as longs so bank delta + king-mined income never overflows int.
+    windowNetIncome += change - windowChanges[nextWindowSlot];
+    windowChanges[nextWindowSlot] = change;
     nextWindowSlot++;
     if (nextWindowSlot == INCOME_WINDOW_TURNS) {
       nextWindowSlot = 0;

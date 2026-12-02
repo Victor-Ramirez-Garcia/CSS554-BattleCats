@@ -275,4 +275,101 @@ public class FoodBudgetTest {
     }
     assertTrue(budget.canFeedAnotherKing());
   }
+
+  @Test
+  public void underAttackAllowsEmergencyDefenseSpawningUpToSixtyDownToRebuildFloor() {
+    Object[][] cases = {
+      {"under attack at cost 40 below 800 floor", 300, 40, true, true},
+      {"under attack at cost 60 exactly at 100 floor", 160, 60, true, true},
+      {"under attack at cost 60 one below 100 floor", 159, 60, true, false},
+      {"under attack capped above cost 60 without growth credit", 500, 70, true, false},
+      {"peaceful at cost 40 still respects 800 floor", 300, 40, false, false},
+      {"under attack rejects non-positive cost", 500, 0, true, false},
+      {"under attack handles Integer.MIN_VALUE without underflow", Integer.MIN_VALUE, 10, true,
+          false},
+    };
+    for (Object[] c : cases) {
+      assertEquals((String) c[0], c[4],
+          new FoodBudget().canSpawn((int) c[1], (int) c[2], (boolean) c[3]));
+    }
+    FoodBudget funded = new FoodBudget();
+    funded.observeStart(1000);
+    funded.recordIncome(140);
+    assertTrue("Cost 70 under attack succeeds when growth credit covers 2x cost",
+        funded.canSpawn(1140, 70, true));
+  }
+
+  @Test
+  public void kingMinedIncomeCreditsGrowthAndRollingWindowWithoutDoubleCounting() {
+    FoodBudget budget = new FoodBudget();
+    assertThrows(IllegalArgumentException.class, () -> budget.recordIncome(-1));
+    budget.recordIncome(0);
+
+    // Mined income before first observeStart credits growth but does not leak into the window.
+    budget.recordIncome(50);
+    int bank = 1000;
+    budget.observeStart(bank);
+    budget.recordIncome(100);
+    bank += 100;
+    assertTrue("Mined income immediately credits growth for a 50-cheese birth",
+        budget.canSpawn(bank, 50));
+    budget.recordBirth(50);
+    bank -= 50;
+    budget.finishTurn(bank);
+    budget.observeStart(bank);
+    assertFalse("Consuming mined growth credit leaves only 50, not double-counted to 150",
+        budget.canSpawn(bank, 50));
+
+    // Interrupted turn (skip finishTurn) after recordIncome must not double-count growth or window.
+    FoodBudget interrupted = new FoodBudget();
+    interrupted.observeStart(1000);
+    interrupted.recordIncome(100);
+    // Suppose turn aborts before finishTurn; next observeStart sees 1100.
+    interrupted.observeStart(1100);
+    interrupted.recordBirth(50);
+    assertFalse("Interrupted turn after recordIncome must not double-count growth credit",
+        interrupted.canSpawn(1050, 50));
+
+    // Exact 299 vs 300 rolling-window threshold using mined income: 99 turns at +3 net = 297,
+    // plus turn 100 at +2 net = 299 (false), then turn 101 at +4 net replacing +3 -> 300 (true).
+    FoodBudget window = new FoodBudget();
+    int wBank = 1000;
+    window.observeStart(wBank);
+    for (int turn = 0; turn < 99; turn++) {
+      window.recordIncome(5);
+      wBank += 5;
+      window.finishTurn(wBank);
+      wBank -= 2;
+      window.observeStart(wBank);
+    }
+    window.recordIncome(4);
+    wBank += 4;
+    window.finishTurn(wBank);
+    wBank -= 2;
+    window.observeStart(wBank);
+    assertFalse("Window net income 299 must not report funded", window.canFeedAnotherKing());
+
+    window.recordIncome(6);
+    wBank += 6;
+    window.finishTurn(wBank);
+    wBank -= 2;
+    window.observeStart(wBank);
+    assertTrue("Window net income 300 reports funded", window.canFeedAnotherKing());
+  }
+
+  @Test
+  public void rollingWindowHandlesBankDeltaPlusMinedIncomeAboveIntegerMaxValue() {
+    FoodBudget budget = new FoodBudget();
+    budget.observeStart(0);
+    budget.recordIncome(100);
+    budget.finishTurn(0);
+    budget.observeStart(Integer.MAX_VALUE);
+    budget.finishTurn(Integer.MAX_VALUE);
+    for (int turn = 1; turn < 100; turn++) {
+      budget.observeStart(Integer.MAX_VALUE);
+      budget.finishTurn(Integer.MAX_VALUE);
+    }
+    assertTrue("Large positive delta + mined income must not wrap negative in rolling window",
+        budget.canFeedAnotherKing());
+  }
 }
